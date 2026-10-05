@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
+use crate::config::DbConfig;
 use crate::paths::TinyPaths;
 use crate::users;
 
@@ -22,11 +23,6 @@ pub struct ReadResult {
 pub struct WriteResult {
     pub rows_affected: usize,
     pub last_insert_rowid: i64,
-}
-
-fn apply_pragmas(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
-    Ok(())
 }
 
 /// Register `hash_password(text)` scalar function used for user management
@@ -110,26 +106,24 @@ fn value_to_json(v: rusqlite::types::Value) -> Value {
     }
 }
 
-/// Queue-less read: open a short-lived read connection per call.
-///
-/// Enforces `stmt.readonly()`: SELECT/WITH.../EXPLAIN pass, everything
-/// mutating is rejected even if disguised.
-pub fn do_read(db_path: PathBuf, sql: String, is_users_db: bool) -> anyhow::Result<ReadResult> {
-    let _ = is_users_db;
-    if !db_path.exists() {
-        anyhow::bail!("database does not exist");
-    }
-    let sql = single_statement(&sql)?;
+/// Open a read-only connection with pragmas applied once.
+fn open_read_conn(db_path: &PathBuf, cfg: &DbConfig) -> anyhow::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
-        &db_path,
+        db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .with_context(|| format!("open {} readonly", db_path.display()))?;
-    // Read-only connection: no WAL switch needed, but busy timeout helps.
-    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+    cfg.apply(&conn).context("apply pragmas")?;
+    Ok(conn)
+}
 
-    let stmt_sql = sql.clone();
-    let mut stmt = conn.prepare(&stmt_sql).context("prepare")?;
+fn run_read(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    max_rows: usize,
+) -> anyhow::Result<ReadResult> {
+    let sql = single_statement(sql)?;
+    let mut stmt = conn.prepare(&sql).context("prepare")?;
     if !stmt.readonly() {
         anyhow::bail!("read endpoint only accepts readonly statements (SELECT/WITH/EXPLAIN)");
     }
@@ -138,6 +132,10 @@ pub fn do_read(db_path: PathBuf, sql: String, is_users_db: bool) -> anyhow::Resu
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut q = stmt.query([]).context("query")?;
     while let Some(row) = q.next().context("fetch row")? {
+        // Fail fast at the cap so clients paginate with LIMIT/OFFSET.
+        if max_rows > 0 && rows.len() >= max_rows {
+            anyhow::bail!("row limit {max_rows} exceeded, use LIMIT/OFFSET to paginate");
+        }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let v: rusqlite::types::Value = row.get(i).context("decode value")?;
@@ -145,50 +143,110 @@ pub fn do_read(db_path: PathBuf, sql: String, is_users_db: bool) -> anyhow::Resu
         }
         rows.push(out);
     }
-    Ok(ReadResult {
-        columns,
-        rows,
-    })
+    if max_rows > 0 && rows.len() > max_rows {
+        anyhow::bail!("row limit {max_rows} exceeded, use LIMIT/OFFSET to paginate");
+    }
+    Ok(ReadResult { columns, rows })
 }
 
-/// Execute one write statement inside its own transaction.
-/// Caller must have resolved ACL + path already.
-fn do_write_once(db_path: &PathBuf, sql: &str, is_users_db: bool) -> anyhow::Result<WriteResult> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let conn = rusqlite::Connection::open(db_path)
-        .with_context(|| format!("open {}", db_path.display()))?;
-    apply_pragmas(&conn)?;
-    if is_users_db {
-        register_hash_fn(&conn)?;
-    }
-    let sql = single_statement(sql)?;
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = (|| -> anyhow::Result<WriteResult> {
-        let mut stmt = conn.prepare(&sql).context("prepare")?;
-        let rows_affected = stmt.execute([]).context("execute")? as usize;
-        let last_insert_rowid = conn.last_insert_rowid();
-        Ok(WriteResult {
-            rows_affected,
-            last_insert_rowid,
-        })
-    })();
-    match result {
-        Ok(r) => {
-            conn.execute_batch("COMMIT").context("commit")?;
-            Ok(r)
+// ---------------------------------------------------------------------------
+// Read pool: queue-less reads, one small pool of read-only connections per DB.
+// ---------------------------------------------------------------------------
+
+const READ_POOL_SIZE: usize = 8;
+
+/// A checkout-able pool of read-only connections, keyed by db name.
+#[derive(Clone, Default)]
+pub struct ReadPool {
+    inner: Arc<Mutex<HashMap<String, Vec<rusqlite::Connection>>>>,
+    paths: Option<Arc<TinyPaths>>,
+    config: Arc<DbConfig>,
+}
+
+impl ReadPool {
+    pub fn new(paths: Arc<TinyPaths>, config: Arc<DbConfig>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            paths: Some(paths),
+            config,
         }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
+    }
+
+    #[cfg(test)]
+    fn test_pool(root: std::path::PathBuf, config: DbConfig) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            paths: Some(Arc::new(TinyPaths::from_root(root))),
+            config: Arc::new(config),
         }
+    }
+
+    fn checkout(
+        &self,
+        db: &str,
+    ) -> anyhow::Result<(rusqlite::Connection, PooledGuard<'_>)> {
+        let paths = self
+            .paths
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("read pool has no paths"))?;
+        let db_path = paths.db_path(db)?;
+        if !db_path.exists() {
+            anyhow::bail!("database does not exist");
+        }
+        let mut map = self.inner.lock().unwrap();
+        if let Some(conns) = map.get_mut(db) {
+            if let Some(conn) = conns.pop() {
+                drop(map);
+                return Ok((conn, PooledGuard {
+                    pool: &self.inner,
+                    db: db.to_string(),
+                }));
+            }
+        }
+        drop(map);
+        let conn = open_read_conn(&db_path, &self.config)?;
+        Ok((conn, PooledGuard {
+            pool: &self.inner,
+            db: db.to_string(),
+        }))
+    }
+
+    /// Queue-less read: checkout (or open) a read-only connection, run the
+    /// query, return the connection to the pool.
+    pub fn read(&self, db: &str, sql: &str) -> anyhow::Result<ReadResult> {
+        let max_rows = self.config.max_rows;
+        let (conn, guard) = self.checkout(db)?;
+        let res = run_read(&conn, sql, max_rows);
+        guard.release(conn);
+        res
+    }
+
+    #[cfg(test)]
+    fn pooled_count(&self, db: &str) -> usize {
+        self.inner.lock().unwrap().get(db).map(|v| v.len()).unwrap_or(0)
+    }
+}
+
+/// Returns its connection to the pool when given one, or does nothing.
+struct PooledGuard<'a> {
+    pool: &'a Mutex<HashMap<String, Vec<rusqlite::Connection>>>,
+    db: String,
+}
+
+impl PooledGuard<'_> {
+    fn release(mut self, conn: rusqlite::Connection) {
+        let mut map = self.pool.lock().unwrap();
+        let entry = map.entry(std::mem::take(&mut self.db)).or_default();
+        if entry.len() < READ_POOL_SIZE {
+            entry.push(conn);
+        }
+        // else drop: pool full, close the extra connection.
     }
 }
 
 // ---------------------------------------------------------------------------
-// Per-DB write queues: one writer task per open DB, FIFO, each statement in
-// its own transaction.
+// Per-DB write queues: one dedicated OS thread + FIFO queue per open DB,
+// persistent connection, each statement in its own transaction.
 // ---------------------------------------------------------------------------
 
 struct WriteJob {
@@ -196,17 +254,19 @@ struct WriteJob {
     reply: oneshot::Sender<Result<WriteResult, String>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WriteRegistry {
-    inner: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<WriteJob>>>>,
-    paths: Option<Arc<TinyPaths>>,
+    inner: Arc<Mutex<HashMap<String, mpsc::Sender<WriteJob>>>>,
+    paths: Arc<TinyPaths>,
+    config: Arc<DbConfig>,
 }
 
 impl WriteRegistry {
-    pub fn new(paths: Arc<TinyPaths>) -> Self {
+    pub fn new(paths: Arc<TinyPaths>, config: Arc<DbConfig>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            paths: Some(paths),
+            paths,
+            config,
         }
     }
 
@@ -214,35 +274,35 @@ impl WriteRegistry {
     fn test_registry(root: std::path::PathBuf) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            paths: Some(Arc::new(TinyPaths::from_root(root))),
+            paths: Arc::new(TinyPaths::from_root(root)),
+            config: Arc::new(DbConfig::default()),
         }
     }
 
-    fn sender_for(&self, db: &str) -> anyhow::Result<mpsc::UnboundedSender<WriteJob>> {
-        let paths = self
-            .paths
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("write registry has no paths"))?;
+    fn sender_for(&self, db: &str) -> anyhow::Result<mpsc::Sender<WriteJob>> {
+        // Fail fast on bad names before spawning anything.
+        self.paths.db_path(db)?;
         let mut map = self.inner.lock().unwrap();
         if let Some(tx) = map.get(db) {
             return Ok(tx.clone());
         }
-        let (tx, rx) = mpsc::unbounded_channel::<WriteJob>();
-        let db_name = db.to_string();
+        let (tx, rx) = mpsc::channel::<WriteJob>();
         map.insert(db.to_string(), tx.clone());
         drop(map);
-        tokio::spawn(writer_loop(paths, db_name, rx));
+        let paths = self.paths.clone();
+        let config = self.config.clone();
+        let db_name = db.to_string();
+        std::thread::Builder::new()
+            .name(format!("tinydb-write-{db_name}"))
+            .spawn(move || writer_loop(paths, config, db_name, rx))
+            .context("spawn writer thread")?;
         Ok(tx)
     }
 
     /// Enqueue a write for `db` and wait for its own-transaction result.
+    /// Async signature (blocks on the oneshot reply); the actual SQLite work
+    /// runs on the DB's dedicated writer thread.
     pub async fn submit(&self, db: &str, sql: String) -> anyhow::Result<WriteResult> {
-        // Resolve path eagerly so typos fail fast before queueing.
-        let paths = self
-            .paths
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("write registry has no paths"))?;
-        paths.db_path(db)?;
         let tx = self.sender_for(db)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(WriteJob { sql, reply: reply_tx })
@@ -254,27 +314,98 @@ impl WriteRegistry {
     }
 }
 
-async fn writer_loop(
+/// Open the writer connection once; reopen after a poison error.
+fn open_writer_conn(
+    paths: &TinyPaths,
+    config: &DbConfig,
+    db: &str,
+) -> anyhow::Result<rusqlite::Connection> {
+    let db_path = paths.db_path(db)?;
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = rusqlite::Connection::open(&db_path)
+        .with_context(|| format!("open {}", db_path.display()))?;
+    config.apply(&conn).context("apply pragmas")?;
+    if db == "#users" {
+        register_hash_fn(&conn)?;
+    }
+    Ok(conn)
+}
+
+/// Returns true if the error likely poisoned the connection (reopen helps).
+fn is_poison_error(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}").to_lowercase();
+    s.contains("not a database")
+        || s.contains("file is not a database")
+        || s.contains("database disk image is malformed")
+        || s.contains("database is locked")
+}
+
+fn writer_loop(
     paths: Arc<TinyPaths>,
+    config: Arc<DbConfig>,
     db: String,
-    mut rx: mpsc::UnboundedReceiver<WriteJob>,
+    rx: mpsc::Receiver<WriteJob>,
 ) {
-    let db_path = match paths.db_path(&db) {
-        Ok(p) => p,
-        Err(_) => return,
+    let mut conn = match open_writer_conn(&paths, &config, &db) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("writer for {db} failed to open: {e:#}; draining queue with errors");
+            for job in rx {
+                let _ = job.reply.send(Err(format!("{e:#}")));
+            }
+            return;
+        }
     };
-    let is_users_db = db == "#users";
-    while let Some(job) = rx.recv().await {
-        let path = db_path.clone();
-        let sql = job.sql.clone();
-        // Run the blocking sqlite work off the async executor, preserving
-        // FIFO order by awaiting each job before taking the next.
-        let res = tokio::task::spawn_blocking(move || {
-            do_write_once(&path, &sql, is_users_db).map_err(|e| format!("{e:#}"))
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("worker join error: {e}")));
-        let _ = job.reply.send(res);
+    for job in rx {
+        let sql = match single_statement(&job.sql) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = job.reply.send(Err(format!("{e:#}")));
+                continue;
+            }
+        };
+        let res = (|| -> anyhow::Result<WriteResult> {
+            conn.execute_batch("BEGIN IMMEDIATE").context("begin")?;
+            let step = (|| -> anyhow::Result<WriteResult> {
+                let mut stmt = conn.prepare(&sql).context("prepare")?;
+                let rows_affected = stmt.execute([]).context("execute")? as usize;
+                let last_insert_rowid = conn.last_insert_rowid();
+                Ok(WriteResult {
+                    rows_affected,
+                    last_insert_rowid,
+                })
+            })();
+            match step {
+                Ok(r) => {
+                    conn.execute_batch("COMMIT").context("commit")?;
+                    Ok(r)
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e)
+                }
+            }
+        })();
+        match res {
+            Ok(w) => {
+                let _ = job.reply.send(Ok(w));
+            }
+            Err(e) => {
+                // One bad DB must not wedge its queue: reopen once, keep going.
+                if is_poison_error(&e) {
+                    match open_writer_conn(&paths, &config, &db) {
+                        Ok(c) => conn = c,
+                        Err(re) => {
+                            let _ = job.reply.send(Err(format!("{e:#}; reopen failed: {re:#}")));
+                            continue;
+                        }
+                    }
+                }
+                let _ = job.reply.send(Err(format!("{e:#}")));
+            }
+        }
     }
 }
 
@@ -296,42 +427,47 @@ mod tests {
         assert!(single_statement("SELECT 'a;b'").is_ok());
     }
 
-    #[tokio::test]
-    async fn write_then_read_roundtrip() {
-        let root: PathBuf = std::env::temp_dir().join(format!(
-            "tinydb-test-{}-{}",
+    fn temp_root(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tinydb-{prefix}-{}-{}",
             std::process::id(),
             rand::random::<u64>()
-        ));
+        ))
+    }
+
+    #[tokio::test]
+    async fn write_then_read_roundtrip() {
+        let root = temp_root("test");
         let paths = TinyPaths::from_root(root.clone());
         paths.ensure_dirs().unwrap();
-        let reg = WriteRegistry::test_registry(root.clone());
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
 
-        reg.submit("shop", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into())
+        writes
+            .submit("shop", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into())
             .await
             .unwrap();
-        let w = reg
+        let w = writes
             .submit("shop", "INSERT INTO t(v) VALUES('x')".into())
             .await
             .unwrap();
         assert_eq!(w.rows_affected, 1);
 
-        let db_path = paths.db_path("shop").unwrap();
-        let r = do_read(db_path, "SELECT v FROM t".into(), false).unwrap();
+        let r = reads.read("shop", "SELECT v FROM t").unwrap();
         assert_eq!(r.columns, vec!["v".to_string()]);
         assert_eq!(r.rows.len(), 1);
 
         // read endpoint rejects writes
-        let db_path = paths.db_path("shop").unwrap();
-        assert!(do_read(db_path, "DELETE FROM t".into(), false).is_err());
+        assert!(reads.read("shop", "DELETE FROM t").is_err());
 
         // failing write doesn't poison the queue
         assert!(
-            reg.submit("shop", "INSERT INTO nope_missing (a) VALUES(1)".into())
+            writes
+                .submit("shop", "INSERT INTO nope_missing (a) VALUES(1)".into())
                 .await
                 .is_err()
         );
-        let w2 = reg
+        let w2 = writes
             .submit("shop", "INSERT INTO t(v) VALUES('y')".into())
             .await
             .unwrap();
@@ -342,22 +478,21 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_writes_serialized() {
-        let root: PathBuf = std::env::temp_dir().join(format!(
-            "tinydb-conc-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let root = temp_root("conc");
         let paths = TinyPaths::from_root(root.clone());
         paths.ensure_dirs().unwrap();
-        let reg = WriteRegistry::test_registry(root.clone());
-        reg.submit("c", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into())
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("c", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into())
             .await
             .unwrap();
         let mut handles = Vec::new();
         for i in 0..20 {
-            let reg = reg.clone();
+            let writes = writes.clone();
             handles.push(tokio::spawn(async move {
-                reg.submit("c", format!("INSERT INTO t(v) VALUES('v{i}')"))
+                writes
+                    .submit("c", format!("INSERT INTO t(v) VALUES('v{i}')"))
                     .await
                     .unwrap();
             }));
@@ -365,9 +500,63 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-        let db_path = paths.db_path("c").unwrap();
-        let r = do_read(db_path, "SELECT COUNT(*) FROM t".into(), false).unwrap();
+        let r = reads.read("c", "SELECT COUNT(*) FROM t").unwrap();
         assert_eq!(r.rows[0][0], Value::from(20));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn row_cap_trips_and_pagination_works() {
+        let root = temp_root("cap");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(
+            root.clone(),
+            DbConfig {
+                max_rows: 5,
+                ..DbConfig::default()
+            },
+        );
+        writes
+            .submit("cap", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into())
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            writes.submit("cap", "INSERT INTO t DEFAULT VALUES".into()).await.unwrap();
+        }
+        let err = reads.read("cap", "SELECT * FROM t").unwrap_err();
+        assert!(format!("{err:#}").contains("row limit 5 exceeded"));
+        let page = reads.read("cap", "SELECT * FROM t LIMIT 5 OFFSET 0").unwrap();
+        assert_eq!(page.rows.len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn writer_pragmas_set_once() {
+        let root = temp_root("pragma");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("p", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into())
+            .await
+            .unwrap();
+        // journal_mode is persistent: WAL here proves the writer thread ran
+        // DbConfig::apply at connection creation (only the writer opened it).
+        // synchronous/temp_store are per-connection (verified on the owning
+        // connection in config::tests), so they can't be observed from here.
+        let db_path = paths.db_path("p").unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_lowercase(), "wal");
+        // Read pool actually reuses connections instead of reopening.
+        reads.read("p", "SELECT * FROM t").unwrap();
+        reads.read("p", "SELECT * FROM t").unwrap();
+        assert!(reads.pooled_count("p") >= 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

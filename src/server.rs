@@ -5,7 +5,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::db::{self, WriteRegistry};
+use crate::db::{ReadPool, WriteRegistry};
 use crate::paths::TinyPaths;
 use crate::proto::{Request, Response};
 use crate::users::{self, Role, access_for};
@@ -14,6 +14,7 @@ use crate::users::{self, Role, access_for};
 pub struct ServerState {
     pub paths: Arc<TinyPaths>,
     pub writes: WriteRegistry,
+    pub reads: ReadPool,
 }
 
 #[derive(Debug, Default)]
@@ -66,26 +67,35 @@ async fn handle_connection(
 
 async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> Response {
     match req.op.as_str() {
-        "login" => op_login(req, session, state),
+        "login" => op_login(req, session, state).await,
         "read" => op_read(req, session, state).await,
         "write" => op_write(req, session, state).await,
         other => Response::err(req.id, format!("unknown op '{other}' (want login|read|write)")),
     }
 }
 
-fn op_login(req: Request, session: &mut Session, state: &ServerState) -> Response {
+async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> Response {
     let (Some(username), Some(password)) = (req.username, req.password) else {
         return Response::err(req.id, "login requires username and password");
     };
-    match users::verify_login(&state.paths.users_db, &username, &password) {
-        Some(role) => {
+    // Argon2 verify is expensive (~50-200ms): keep it off the async executor.
+    let users_db = state.paths.users_db.clone();
+    let id = req.id;
+    let verified = tokio::task::spawn_blocking(move || {
+        users::verify_login(&users_db, &username, &password)
+            .map(|role| (username, role))
+    })
+    .await;
+    match verified {
+        Ok(Some((username, role))) => {
             session.username = Some(username);
             session.role = Some(role);
-            let mut r = Response::ok(req.id);
+            let mut r = Response::ok(id);
             r.role = Some(role.as_str().to_string());
             r
         }
-        None => Response::err(req.id, "invalid credentials"),
+        Ok(None) => Response::err(id, "invalid credentials"),
+        Err(e) => Response::err(id, format!("login task failed: {e}")),
     }
 }
 
@@ -115,7 +125,7 @@ fn check_access(
         )),
         crate::users::Access::Deny => Err(Response::err(
             req.id,
-            format!("forbidden: #{db} is admin-only"),
+            format!("forbidden: {db} is admin-only"),
         )),
     }
 }
@@ -133,13 +143,13 @@ async fn op_read(req: Request, session: &Session, state: &ServerState) -> Respon
         return Response::err(req.id, "read requires sql");
     };
     let db_path = match state.paths.db_path(&db) {
-        Ok(p) => p,
+        Ok(_) => db.clone(),
         Err(e) => return Response::err(req.id, format!("{e:#}")),
     };
-    let is_users = db == "#users";
     // Blocking sqlite read on a blocking thread; reads never touch the write queue.
     let id = req.id;
-    match tokio::task::spawn_blocking(move || db::do_read(db_path, sql, is_users)).await {
+    let reads = state.reads.clone();
+    match tokio::task::spawn_blocking(move || reads.read(&db_path, &sql)).await {
         Ok(Ok(r)) => {
             let mut resp = Response::ok(id);
             let row_count = r.rows.len();

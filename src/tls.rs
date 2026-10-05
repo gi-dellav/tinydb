@@ -34,11 +34,21 @@ pub fn load_or_generate(paths: &TinyPaths) -> anyhow::Result<Arc<ServerConfig>> 
 }
 
 fn generate_self_signed(paths: &TinyPaths) -> anyhow::Result<()> {
-    let subject = vec!["tinydb".to_string()];
-    let cert = rcgen::generate_simple_self_signed(subject)
+    // SANs: service name + loopback IPs so the default --host 127.0.0.1
+    // verifies against the pinned cert.
+    let mut params = rcgen::CertificateParams::new(vec!["tinydb".to_string()])?;
+    params.subject_alt_names = vec![
+        rcgen::SanType::DnsName("tinydb".to_string().try_into()?),
+        rcgen::SanType::DnsName("localhost".to_string().try_into()?),
+        rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        rcgen::SanType::IpAddress(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+    ];
+    let key_pair = rcgen::KeyPair::generate()?;
+    let cert = params
+        .self_signed(&key_pair)
         .map_err(|e| anyhow::anyhow!("rcgen generate: {e}"))?;
-    let cert_pem = cert.cert.pem();
-    let key_pem = cert.signing_key.serialize_pem();
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
 
     std::fs::create_dir_all(&paths.certs_dir)?;
     std::fs::write(&paths.cert_file, cert_pem)?;

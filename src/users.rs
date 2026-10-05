@@ -61,13 +61,18 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS users(
   role TEXT NOT NULL CHECK(role IN ('Standard','Admin'))
 )";
 
+use crate::config::DbConfig;
+
 /// Open (creating if needed) the users DB and ensure schema + pragmas.
-pub fn open_users_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
+pub fn open_users_db(
+    path: &std::path::Path,
+    config: &DbConfig,
+) -> anyhow::Result<rusqlite::Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let conn = rusqlite::Connection::open(path)?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
+    config.apply(&conn)?;
     conn.execute_batch(SCHEMA)?;
     Ok(conn)
 }
@@ -111,8 +116,8 @@ pub fn verify_login(users_db: &std::path::Path, username: &str, password: &str) 
 }
 
 /// Number of users in users.db (for bootstrap check).
-pub fn user_count(users_db: &std::path::Path) -> anyhow::Result<i64> {
-    let conn = open_users_db(users_db)?;
+pub fn user_count(users_db: &std::path::Path, config: &DbConfig) -> anyhow::Result<i64> {
+    let conn = open_users_db(users_db, config)?;
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     Ok(n)
 }
@@ -120,11 +125,12 @@ pub fn user_count(users_db: &std::path::Path) -> anyhow::Result<i64> {
 /// Insert a user directly (used for bootstrap + tests).
 pub fn create_user_direct(
     users_db: &std::path::Path,
+    config: &DbConfig,
     username: &str,
     password: &str,
     role: Role,
 ) -> anyhow::Result<()> {
-    let conn = open_users_db(users_db)?;
+    let conn = open_users_db(users_db, config)?;
     let hash = hash_password(password)?;
     conn.execute(
         "INSERT INTO users(username, password_hash, role) VALUES(?1, ?2, ?3)",

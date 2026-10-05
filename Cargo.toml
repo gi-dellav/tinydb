@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "tinydb-cli"]
+resolver = "2"
+
 [package]
 name = "tinydb"
 version = "0.1.0"
