@@ -138,32 +138,44 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("logged in as {user} ({role})");
     }
 
-    match cli.command {
+    let as_json = cli.json;
+    let command = cli.command;
+    let result = execute(&mut client, command, as_json).await;
+    // Best-effort TLS close_notify so the server sees a clean disconnect
+    // instead of "peer closed connection without sending TLS close_notify".
+    if let Err(e) = client.close().await {
+        eprintln!("warning: clean shutdown failed: {e:#}");
+    }
+    result
+}
+
+async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow::Result<()> {
+    match command {
         Command::Read(q) => {
             let sql = sql_or_stdin(q.sql)?;
             let params = parse_params(&q.params)?;
             let resp = client.query("read", &q.db, &sql, &params).await?;
-            print_read(&resp, cli.json)?;
+            print_read(&resp, as_json)?;
         }
         Command::Write(q) => {
             let sql = sql_or_stdin(q.sql)?;
             let params = parse_params(&q.params)?;
             let resp = client.query("write", &q.db, &sql, &params).await?;
-            print_write(&resp, cli.json)?;
+            print_write(&resp, as_json)?;
         }
         Command::Batch(b) => {
             let sqls = sqls_or_stdin(b.sqls)?;
             let params = parse_params(&b.params)?;
             let resp = client.batch(&b.db, &sqls, &params).await?;
-            print_write(&resp, cli.json)?;
-            if !cli.json {
+            print_write(&resp, as_json)?;
+            if !as_json {
                 println!("{} statement(s) committed", sqls.len());
             }
         }
         Command::Stats => {
             let resp = client.send(json!({"op": "stats"})).await?;
             check_ok(&resp)?;
-            if cli.json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
                 print_stats(&resp["stats"])?;
@@ -179,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
                         &[],
                     )
                     .await?;
-                print_read(&resp, cli.json)?;
+                print_read(&resp, as_json)?;
             }
             UsersCommand::Add(a) => {
                 if a.role != "Standard" && a.role != "Admin" {
@@ -198,8 +210,8 @@ async fn main() -> anyhow::Result<()> {
                         &[json!(a.username), json!(new_pw), json!(a.role)],
                     )
                     .await?;
-                print_write(&resp, cli.json)?;
-                if !cli.json {
+                print_write(&resp, as_json)?;
+                if !as_json {
                     println!("user '{}' created with role {}", a.username, a.role);
                 }
             }
@@ -213,7 +225,7 @@ async fn main() -> anyhow::Result<()> {
                     )
                     .await?;
                 check_ok(&resp)?;
-                if cli.json {
+                if as_json {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                 } else if resp["rows_affected"].as_u64().unwrap_or(0) == 0 {
                     println!("no such user '{username}'");
@@ -312,6 +324,13 @@ impl Client {
             req["params"] = json!(params);
         }
         self.send(req).await
+    }
+
+    /// Send TLS `close_notify` and close the socket, so the server records a
+    /// clean shutdown rather than an unexpected EOF.
+    async fn close(&mut self) -> anyhow::Result<()> {
+        self.writer.shutdown().await?;
+        Ok(())
     }
 
     fn alloc_id(&mut self) -> u64 {

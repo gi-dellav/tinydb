@@ -110,7 +110,11 @@ pub async fn serve(
             let _permit = permit;
             active.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = handle_connection(stream, &acceptor, &state, conn_shutdown).await {
-                eprintln!("connection {peer} closed with error: {e:#}");
+                // A peer that vanishes without a TLS close_notify yields
+                // `UnexpectedEof`; that is a normal disconnect, not an error.
+                if !is_clean_disconnect(&e) {
+                    eprintln!("connection {peer} closed with error: {e:#}");
+                }
             }
             active.fetch_sub(1, Ordering::Relaxed);
         });
@@ -123,6 +127,16 @@ pub async fn serve(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Ok(())
+}
+
+/// True when the error is just the peer dropping the socket without a TLS
+/// `close_notify` (`UnexpectedEof`), which rustls reports but is not a fault.
+fn is_clean_disconnect(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+    })
 }
 
 async fn handle_connection(
@@ -353,6 +367,15 @@ mod tests {
             Some("")
         );
         assert_eq!(read_line_capped(&mut r, &mut buf, 16).await.unwrap(), None);
+    }
+
+    #[test]
+    fn clean_disconnect_detects_unexpected_eof() {
+        let io = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let wrapped = anyhow::Error::new(io).context("while reading");
+        assert!(is_clean_disconnect(&wrapped));
+        let other = anyhow::anyhow!("some other failure");
+        assert!(!is_clean_disconnect(&other));
     }
 
     #[tokio::test]
