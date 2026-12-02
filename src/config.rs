@@ -3,15 +3,19 @@
 ///
 /// - `journal_mode=WAL`: non-blocking readers alongside a writer. Persistent
 ///   in the DB file, so readers inherit it automatically.
-/// - `synchronous=NORMAL|FULL`: NORMAL skips the per-commit fsync (fast,
-///   tiny power-loss window). FULL restores fsync-every-commit durability.
+/// - `synchronous=FULL|NORMAL`: FULL fsyncs every commit (survives power
+///   loss); NORMAL skips it (fast, tiny power-loss window). Write volume here
+///   is low, so FULL is the default.
 /// - `busy_timeout=5000`: wait instead of failing instantly on lock contention.
-/// - `temp_store=MEMORY|FILE`: MEMORY keeps sort/temp tables in RAM (no temp
-///   file churn); FILE spills to disk (bounded RAM for huge sorts).
-/// - `cache_size`: negative = KiB (e.g. -64000 ≈ 62.5 MiB page cache per conn).
+/// - `temp_store=DEFAULT|MEMORY`: DEFAULT/FILE spills sort/temp tables to disk
+///   (bounded RAM on small hardware); MEMORY keeps them in RAM.
+/// - `cache_size`: negative = KiB (e.g. -16000 ≈ 16 MiB page cache per conn).
 /// - `mmap_size`: memory-mapped I/O window (default 256 MiB).
-/// - `wal_autocheckpoint=1000`: checkpoint WAL every 1000 pages (bounds WAL).
-/// - `journal_size_limit`: cap WAL file size (default 64 MiB).
+/// - `wal_autocheckpoint=0`: disable the per-write auto-checkpoint; the writer
+///   thread runs a passive checkpoint when its queue goes idle instead.
+/// - `journal_size_limit`: cap WAL file size (64 MiB).
+/// - `trusted_schema=OFF`, `SQLITE_DBCONFIG_DEFENSIVE`: untrusted SQL can't
+///   escalate via schema/PRAGMA tricks.
 /// - `foreign_keys=ON`: enforce FK constraints (needed for sales/logistics).
 #[derive(Debug, Clone)]
 pub struct DbConfig {
@@ -30,23 +34,44 @@ pub struct DbConfig {
     pub max_conns: usize,
     /// Max bytes in one request line (bounds memory per connection).
     pub max_line_bytes: usize,
-    /// Abort any single statement after this many ms (0 = no limit).
-    pub query_timeout_ms: u64,
+    /// Abort a read statement after this many ms (0 = no limit).
+    pub read_timeout_ms: u64,
+    /// Abort a write statement after this many ms (0 = no limit). Short so a
+    /// runaway write can't stall every client behind the single writer.
+    pub write_timeout_ms: u64,
+    /// Cap on bytes buffered for one read result (0 = no limit).
+    pub max_result_bytes: usize,
+}
+
+/// Hard cap on bytes buffered for one read result.
+pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Cap the on-disk WAL, in bytes.
+pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
+
+/// `min(4, cpu_count)` — more readers than this just multiply cache cost.
+fn default_read_pool() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4)
 }
 
 impl Default for DbConfig {
     fn default() -> Self {
         Self {
-            sync_full: false,
+            sync_full: true,
             max_rows: 10_000,
-            temp_store_memory: true,
-            cache_mb: 64,
+            temp_store_memory: false,
+            cache_mb: 16,
             mmap_mb: 256,
-            read_pool_size: 8,
+            read_pool_size: default_read_pool(),
             slow_ms: 100,
             max_conns: 64,
             max_line_bytes: 1024 * 1024,
-            query_timeout_ms: 30_000,
+            read_timeout_ms: 30_000,
+            write_timeout_ms: 7_500,
+            max_result_bytes: MAX_RESULT_BYTES,
         }
     }
 }
@@ -75,6 +100,12 @@ impl DbConfig {
         let cache_kib = -((self.cache_mb.max(1) * 1024) as i64);
         // mmap window in bytes.
         let mmap_bytes = (self.mmap_mb * 1024 * 1024) as i64;
+        // Defensive mode: untrusted SQL can't corrupt the schema or misuse
+        // PRAGMAs (defense in depth alongside trusted_schema=OFF below).
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE,
+            true,
+        );
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; \
              PRAGMA synchronous={}; \
@@ -82,8 +113,9 @@ impl DbConfig {
              PRAGMA temp_store={}; \
              PRAGMA cache_size={cache_kib}; \
              PRAGMA mmap_size={mmap_bytes}; \
-             PRAGMA wal_autocheckpoint=1000; \
-             PRAGMA journal_size_limit=67108864; \
+             PRAGMA wal_autocheckpoint=0; \
+             PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT}; \
+             PRAGMA trusted_schema=OFF; \
              PRAGMA foreign_keys=ON;",
             self.synchronous(),
             self.temp_store()
@@ -97,6 +129,12 @@ impl DbConfig {
     pub fn optimize(conn: &rusqlite::Connection) {
         // Best-effort: never fail a worker for maintenance.
         let _ = conn.execute_batch("PRAGMA optimize;");
+    }
+
+    /// Passive checkpoint: shrinks the WAL after a write burst without
+    /// blocking readers (used because wal_autocheckpoint is disabled).
+    pub fn checkpoint(conn: &rusqlite::Connection) {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
 }
 
@@ -112,6 +150,25 @@ mod tests {
         let sync: i64 = conn
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
             .unwrap();
+        assert_eq!(sync, 2, "FULL by default (durable commits)");
+        let ts: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ts, 1, "FILE by default (bounded RAM)");
+    }
+
+    #[test]
+    fn sync_normal_and_memory_opt_ins() {
+        let cfg = DbConfig {
+            sync_full: false,
+            temp_store_memory: true,
+            ..DbConfig::default()
+        };
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        cfg.apply(&conn).unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(sync, 1, "NORMAL == 1");
         let ts: i64 = conn
             .query_row("PRAGMA temp_store", [], |r| r.get(0))
@@ -120,38 +177,26 @@ mod tests {
     }
 
     #[test]
-    fn sync_full_and_file_opt_outs() {
-        let cfg = DbConfig {
-            sync_full: true,
-            temp_store_memory: false,
-            ..DbConfig::default()
-        };
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        cfg.apply(&conn).unwrap();
-        let sync: i64 = conn
-            .query_row("PRAGMA synchronous", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(sync, 2, "FULL == 2");
-        let ts: i64 = conn
-            .query_row("PRAGMA temp_store", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ts, 1, "FILE == 1");
-    }
-
-    #[test]
     fn sme_defaults_take_effect() {
         let cfg = DbConfig::default();
-        assert_eq!(cfg.cache_mb, 64);
+        assert_eq!(cfg.cache_mb, 16);
         assert_eq!(cfg.mmap_mb, 256);
-        assert_eq!(cfg.read_pool_size, 8);
+        assert!(cfg.read_pool_size <= 4);
+        assert_eq!(cfg.write_timeout_ms, 7_500);
+        assert_eq!(cfg.read_timeout_ms, 30_000);
+        assert_eq!(cfg.max_result_bytes, MAX_RESULT_BYTES);
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         cfg.apply(&conn).unwrap();
         let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(cache, -65536, "64 MiB page cache in KiB");
-        let mmap: i64 = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(mmap, 256 * 1024 * 1024);
+        assert_eq!(cache, -16384, "16 MiB page cache in KiB");
         let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         assert_eq!(fk, 1, "FK enforcement on");
+        let ts: i64 = conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
+        assert_eq!(ts, 0, "trusted_schema off");
+        let defensive = conn
+            .db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
+            .unwrap();
+        assert!(defensive, "defensive mode on");
         // wal_autocheckpoint only answers on file-backed DBs (:memory: has no WAL).
         let dir = std::env::temp_dir().join(format!(
             "tinydb-cfg-{}-{}",
@@ -161,13 +206,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fconn = rusqlite::Connection::open(dir.join("t.db")).unwrap();
         cfg.apply(&fconn).unwrap();
+        // mmap_size only reports a value on file-backed DBs (:memory: has none).
+        let mmap: i64 = fconn.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(mmap, 256 * 1024 * 1024);
         let ckpt: i64 = fconn
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ckpt, 1000);
+        assert_eq!(ckpt, 0, "auto-checkpoint disabled; writer checkpoints on idle");
+        let jsl: i64 = fconn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jsl, JOURNAL_SIZE_LIMIT);
         drop(fconn);
         let _ = std::fs::remove_dir_all(&dir);
-        // optimize() is best-effort and must never fail.
+        // best-effort maintenance must never fail
         DbConfig::optimize(&conn);
+        DbConfig::checkpoint(&conn);
     }
 }

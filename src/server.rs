@@ -9,6 +9,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry, WriteStmt};
+use crate::dbadmin::DbAdmin;
 use crate::paths::TinyPaths;
 use crate::proto::{Request, Response};
 use crate::stats::Stats;
@@ -22,6 +23,8 @@ pub struct ServerState {
     pub stats: Arc<Stats>,
     /// Connection limits (`max_conns`, `max_line_bytes`).
     pub config: Arc<DbConfig>,
+    /// Admin-only database lifecycle (create/drop/list).
+    pub admin: Arc<DbAdmin>,
 }
 
 /// Read one `\n`-terminated line, refusing to buffer more than `max` bytes.
@@ -183,9 +186,15 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
         "write" => op_write(req, session, state).await,
         "write_batch" => op_write_batch(req, session, state).await,
         "stats" => op_stats(req, session, state).await,
+        "db_list" => op_db_list(req, session, state).await,
+        "db_create" => op_db_create(req, session, state).await,
+        "db_drop" => op_db_drop(req, session, state).await,
         other => Response::err(
             req.id,
-            format!("unknown op '{other}' (want login|read|write|write_batch|stats)"),
+            format!(
+                "unknown op '{other}' \
+                 (want login|read|write|write_batch|stats|db_list|db_create|db_drop)"
+            ),
         ),
     }
 }
@@ -220,6 +229,18 @@ fn require_auth(req: &Request, session: &Session) -> Result<Role, Response> {
         Some(role) => Ok(role),
         None => Err(Response::err(req.id, "not authenticated: call login first")),
     }
+}
+
+/// Database lifecycle is Admin-only, independent of per-DB name policy.
+fn require_admin(req: &Request, session: &Session) -> Result<Role, Response> {
+    let role = require_auth(req, session)?;
+    if !role.is_admin() {
+        return Err(Response::err(
+            req.id,
+            "forbidden: database management is Admin-only",
+        ));
+    }
+    Ok(role)
 }
 
 fn check_access(
@@ -343,10 +364,83 @@ async fn op_stats(req: Request, session: &Session, state: &ServerState) -> Respo
     resp
 }
 
+async fn op_db_list(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let admin = state.admin.clone();
+    let id = req.id;
+    match tokio::task::spawn_blocking(move || admin.list()).await {
+        Ok(Ok(names)) => {
+            let mut resp = Response::ok(id);
+            resp.databases = Some(names);
+            resp
+        }
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_list task failed: {e}")),
+    }
+}
+
+async fn op_db_create(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let Some(db) = req.db else {
+        return Response::err(req.id, "db_create requires db");
+    };
+    let admin = state.admin.clone();
+    let id = req.id;
+    // A create touches the filesystem and opens a connection: blocking work.
+    match tokio::task::spawn_blocking(move || admin.create(&db)).await {
+        Ok(Ok(())) => Response::ok(id),
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_create task failed: {e}")),
+    }
+}
+
+async fn op_db_drop(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let Some(db) = req.db else {
+        return Response::err(req.id, "db_drop requires db");
+    };
+    let admin = state.admin.clone();
+    let id = req.id;
+    // Joins the DB's writer thread: must not run on the async executor.
+    match tokio::task::spawn_blocking(move || admin.drop_db(&db)).await {
+        Ok(Ok(())) => Response::ok(id),
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_drop task failed: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::BufReader;
+
+    fn request(op: &str) -> Request {
+        serde_json::from_value(serde_json::json!({"id": 7, "op": op})).unwrap()
+    }
+
+    fn session(role: Option<Role>) -> Session {
+        Session {
+            username: role.map(|_| "u".to_string()),
+            role,
+        }
+    }
+
+    #[test]
+    fn admin_gate_requires_admin() {
+        let req = request("db_create");
+        assert!(require_admin(&req, &session(Some(Role::Admin))).is_ok());
+        let denied = require_admin(&req, &session(Some(Role::Standard))).unwrap_err();
+        assert!(!denied.ok);
+        assert!(denied.error.unwrap().contains("Admin-only"));
+        let anon = require_admin(&req, &session(None)).unwrap_err();
+        assert!(anon.error.unwrap().contains("not authenticated"));
+    }
 
     #[tokio::test]
     async fn read_line_capped_frames_lines() {

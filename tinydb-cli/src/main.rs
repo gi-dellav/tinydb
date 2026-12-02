@@ -86,6 +86,8 @@ enum Command {
     Stats,
     /// Manage users (admin only; operates on the #users DB).
     Users(UsersArgs),
+    /// Manage databases (admin only): list, create, drop.
+    Db(DbArgs),
     /// Manage saved servers (pinned certificate + credentials).
     Server(ServerArgs),
 }
@@ -147,6 +149,27 @@ struct AddUserArgs {
     /// New user's password (or env TINYDB_NEW_PASS, else prompt).
     #[arg(long, env = "TINYDB_NEW_PASS")]
     new_password: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct DbArgs {
+    #[command(subcommand)]
+    command: DbCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum DbCommand {
+    /// List databases on the server.
+    List,
+    /// Create an empty database.
+    Create { database: String },
+    /// Delete a database and all its data (irreversible).
+    Drop {
+        database: String,
+        /// Do not ask for confirmation (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -672,6 +695,47 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                 print_stats(&resp["stats"])?;
             }
         }
+        Command::Db(d) => match d.command {
+            DbCommand::List => {
+                let resp = client.send(json!({"op": "db_list"})).await?;
+                check_ok(&resp)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    for name in resp["databases"].as_array().cloned().unwrap_or_default() {
+                        println!("{}", name.as_str().unwrap_or("?"));
+                    }
+                }
+            }
+            DbCommand::Create { database } => {
+                let resp = client
+                    .send(json!({"op": "db_create", "db": database}))
+                    .await?;
+                check_ok(&resp)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!("database '{database}' created");
+                }
+            }
+            DbCommand::Drop { database, yes } => {
+                if !yes && !confirm_drop(&database) {
+                    anyhow::bail!(
+                        "aborted: '{database}' not dropped \
+                         (pass --yes to drop without confirmation)"
+                    );
+                }
+                let resp = client
+                    .send(json!({"op": "db_drop", "db": database}))
+                    .await?;
+                check_ok(&resp)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!("database '{database}' dropped");
+                }
+            }
+        },
         Command::Users(u) => match u.command {
             UsersCommand::List => {
                 let resp = client
@@ -1023,6 +1087,15 @@ fn print_stats(s: &Value) -> anyhow::Result<()> {
         int(&["read_pool", "misses"])
     );
     Ok(())
+}
+
+/// Destructive operations ask the user to retype the name. With no terminal
+/// (script, pipe) this refuses rather than deleting on a guess.
+fn confirm_drop(name: &str) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    prompt_line(&format!("type '{name}' to confirm irreversible deletion: ")) == name
 }
 
 /// Prompt for a non-secret value on stderr, then read one line from stdin.

@@ -140,7 +140,36 @@ fn single_statement(sql: &str) -> anyhow::Result<String> {
     if contains_unquoted_semicolon(body) {
         anyhow::bail!("only a single SQL statement is allowed per call");
     }
+    // No raw transaction control: writes get their own transaction (single) or
+    // share one (write_batch). A client COMMIT/ROLLBACK would corrupt that
+    // atomicity, and BEGIN would nest inside it.
+    if let Some(kw) = first_keyword(body)
+        && matches!(
+            kw.as_str(),
+            "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+        )
+    {
+        anyhow::bail!(
+            "raw transaction control is not allowed; use write_batch for atomic multi-statement changes"
+        );
+    }
     Ok(trimmed.to_string())
+}
+
+/// First SQL keyword, skipping leading whitespace and `--`/`/* */` comments.
+fn first_keyword(sql: &str) -> Option<String> {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.find('\n').map_or("", |i| &rest[i + 1..]).trim_start();
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.find("*/").map_or("", |i| &rest[i + 2..]).trim_start();
+        } else {
+            break;
+        }
+    }
+    let end = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(s.len());
+    (end > 0).then(|| s[..end].to_ascii_uppercase())
 }
 
 fn contains_unquoted_semicolon(s: &str) -> bool {
@@ -173,6 +202,25 @@ fn contains_unquoted_semicolon(s: &str) -> bool {
     false
 }
 
+/// Approximate serialized size of one cell (used to cap result memory).
+fn value_bytes(v: &rusqlite::types::Value) -> usize {
+    use rusqlite::types::Value::*;
+    match v {
+        Null => 0,
+        Integer(_) | Real(_) => 8,
+        Text(s) => s.len(),
+        Blob(b) => b.len(),
+    }
+}
+
+/// Defensive: a leaked transaction (we reject BEGIN/COMMIT, but be safe) would
+/// poison the next request on a reused/writer connection.
+fn ensure_autocommit(conn: &rusqlite::Connection) {
+    if !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+}
+
 fn value_to_json(v: rusqlite::types::Value) -> Value {
     match v {
         rusqlite::types::Value::Null => Value::Null,
@@ -201,6 +249,7 @@ fn run_read(
     sql: &str,
     params: &[Value],
     max_rows: usize,
+    max_bytes: usize,
     timeout_ms: u64,
 ) -> anyhow::Result<ReadResult> {
     let _deadline = arm_deadline(conn, timeout_ms);
@@ -222,6 +271,7 @@ fn run_read(
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let bound = bind_params(params);
     let mut q = stmt.query(rusqlite::params_from_iter(bound.iter())).context("query")?;
+    let mut bytes: usize = 0;
     while let Some(row) = q.next().context("fetch row")? {
         // Fail fast at the cap so clients paginate with LIMIT/OFFSET.
         if max_rows > 0 && rows.len() >= max_rows {
@@ -230,7 +280,12 @@ fn run_read(
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let v: rusqlite::types::Value = row.get(i).context("decode value")?;
+            bytes += value_bytes(&v);
             out.push(value_to_json(v));
+        }
+        // Bound buffered result memory so a huge SELECT can't OOM the server.
+        if max_bytes > 0 && bytes > max_bytes {
+            anyhow::bail!("result exceeds {max_bytes} bytes, narrow columns or paginate");
         }
         rows.push(out);
     }
@@ -332,11 +387,15 @@ impl ReadPool {
     pub fn read(&self, db: &str, sql: &str, params: &[Value]) -> anyhow::Result<ReadResult> {
         let t0 = std::time::Instant::now();
         let max_rows = self.config.max_rows;
+        let max_bytes = self.config.max_result_bytes;
         let slow_ms = self.config.slow_ms;
-        let timeout_ms = self.config.query_timeout_ms;
+        let timeout_ms = self.config.read_timeout_ms;
         let res = (|| {
             let (conn, guard) = self.checkout(db)?;
-            let res = run_read(&conn, sql, params, max_rows, timeout_ms);
+            // Buffer fully, then reset/clean the connection before release.
+            let res = run_read(&conn, sql, params, max_rows, max_bytes, timeout_ms);
+            ensure_autocommit(&conn);
+            conn.flush_prepared_statement_cache();
             guard.release(conn);
             res
         })();
@@ -347,6 +406,13 @@ impl ReadPool {
         }
         self.stats.record_read(res.is_ok(), ms, slow);
         res
+    }
+
+    /// Drop every pooled connection for `db`, closing their file handles.
+    /// Used before deleting/renaming the DB file; a connection checked out
+    /// concurrently self-heals because `checkout` re-checks `exists()`.
+    pub fn evict(&self, db: &str) {
+        self.inner.write().unwrap().remove(db);
     }
 
     #[cfg(test)]
@@ -434,10 +500,20 @@ enum WriteReq {
     },
 }
 
+/// Lifecycle state of one database's writer queue.
+enum Slot {
+    Active(mpsc::Sender<WriteReq>),
+    /// An admin operation is closing this DB: no new writes are accepted
+    /// until the name is usable again (or removed).
+    Closing,
+}
+
 #[derive(Clone)]
 pub struct WriteRegistry {
-    inner: Arc<Mutex<HashMap<String, mpsc::Sender<WriteReq>>>>,
-    handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    inner: Arc<Mutex<HashMap<String, Slot>>>,
+    /// Writer thread per DB name, so one DB can be closed (and joined)
+    /// without touching the others.
+    handles: Arc<Mutex<HashMap<String, std::thread::JoinHandle<()>>>>,
     paths: Arc<TinyPaths>,
     config: Arc<DbConfig>,
     stats: Arc<Stats>,
@@ -447,7 +523,7 @@ impl WriteRegistry {
     pub fn new(paths: Arc<TinyPaths>, config: Arc<DbConfig>, stats: Arc<Stats>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            handles: Arc::new(Mutex::new(Vec::new())),
+            handles: Arc::new(Mutex::new(HashMap::new())),
             paths,
             config,
             stats,
@@ -458,7 +534,7 @@ impl WriteRegistry {
     fn test_registry(root: std::path::PathBuf) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            handles: Arc::new(Mutex::new(Vec::new())),
+            handles: Arc::new(Mutex::new(HashMap::new())),
             paths: Arc::new(TinyPaths::from_root(root)),
             config: Arc::new(DbConfig::default()),
             stats: Arc::new(Stats::default()),
@@ -470,9 +546,42 @@ impl WriteRegistry {
     /// process exits. Call only once no connection can submit anymore.
     pub fn shutdown(&self) {
         self.inner.lock().unwrap().clear();
-        let handles: Vec<_> = self.handles.lock().unwrap().drain(..).collect();
-        for h in handles {
+        let handles: Vec<_> = self.handles.lock().unwrap().drain().collect();
+        for (_, h) in handles {
             let _ = h.join();
+        }
+    }
+
+    /// Close the writer for `db` and wait for its thread to finish, so the
+    /// SQLite file handle (and its WAL) is released before an admin operation
+    /// deletes the file. Writes already queued still complete; new ones fail
+    /// fast until `clear_closing`.
+    pub fn close_db(&self, db: &str) -> anyhow::Result<()> {
+        let sender = {
+            let mut map = self.inner.lock().unwrap();
+            match map.insert(db.to_string(), Slot::Closing) {
+                Some(Slot::Active(tx)) => Some(tx),
+                _ => None,
+            }
+        };
+        // Drop the last registry-held sender outside the lock: the writer sees
+        // the queue disconnect after draining, then exits.
+        drop(sender);
+        let handle = self.handles.lock().unwrap().remove(db);
+        if let Some(h) = handle {
+            // Join outside every lock so other DBs keep serving meanwhile.
+            h.join()
+                .map_err(|_| anyhow::anyhow!("writer thread for '{db}' panicked"))?;
+        }
+        Ok(())
+    }
+
+    /// Remove a `Closing` tombstone, making `db` usable again (or leaving the
+    /// name absent so the next write opens a fresh writer).
+    pub fn clear_closing(&self, db: &str) {
+        let mut map = self.inner.lock().unwrap();
+        if matches!(map.get(db), Some(Slot::Closing)) {
+            map.remove(db);
         }
     }
 
@@ -480,11 +589,15 @@ impl WriteRegistry {
         // Fail fast on bad names before spawning anything.
         self.paths.db_path(db)?;
         let mut map = self.inner.lock().unwrap();
-        if let Some(tx) = map.get(db) {
-            return Ok(tx.clone());
+        match map.get(db) {
+            Some(Slot::Active(tx)) => return Ok(tx.clone()),
+            Some(Slot::Closing) => anyhow::bail!(
+                "database '{db}' is being modified by an administrator; retry shortly"
+            ),
+            None => {}
         }
         let (tx, rx) = mpsc::channel::<WriteReq>();
-        map.insert(db.to_string(), tx.clone());
+        map.insert(db.to_string(), Slot::Active(tx.clone()));
         drop(map);
         let paths = self.paths.clone();
         let config = self.config.clone();
@@ -494,7 +607,10 @@ impl WriteRegistry {
             .name(format!("tinydb-write-{db_name}"))
             .spawn(move || writer_loop(paths, config, stats, db_name, rx))
             .context("spawn writer thread")?;
-        self.handles.lock().unwrap().push(handle);
+        self.handles
+            .lock()
+            .unwrap()
+            .insert(db.to_string(), handle);
         Ok(tx)
     }
 
@@ -679,14 +795,17 @@ fn writer_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 idle_streak += 1;
-                // ~1s idle: checkpoint-friendly maintenance, then back off.
+                // ~1s idle: fold the WAL back (autocheckpoint is off) and
+                // refresh planner stats, then back off.
                 if idle_streak == 5 {
+                    DbConfig::checkpoint(&conn);
                     DbConfig::optimize(&conn);
                 }
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // All senders gone: final maintenance, then exit.
+                DbConfig::checkpoint(&conn);
                 DbConfig::optimize(&conn);
                 break;
             }
@@ -703,10 +822,11 @@ fn run_single_write(
     db: &str,
     stmt: &WriteStmt,
 ) -> anyhow::Result<WriteResult> {
+    ensure_autocommit(conn);
     conn.execute_batch("BEGIN IMMEDIATE").context("begin")?;
     // Scoped so the deadline guard is cleared before any reopen below.
     let step = {
-        let _deadline = arm_deadline(conn, config.query_timeout_ms);
+        let _deadline = arm_deadline(conn, config.write_timeout_ms);
         exec_one(conn, stmt)
     };
     match step {
@@ -737,13 +857,14 @@ fn run_batch_write(
     db: &str,
     stmts: &[WriteStmt],
 ) -> anyhow::Result<BatchResult> {
+    ensure_autocommit(conn);
     conn.execute_batch("BEGIN IMMEDIATE").context("begin")?;
     let mut rows_affected: usize = 0;
     let mut last_insert_rowid: i64 = 0;
     let mut step_err: Option<anyhow::Error> = None;
     // Scoped so the deadline guard is cleared before any reopen below.
     {
-        let _deadline = arm_deadline(conn, config.query_timeout_ms);
+        let _deadline = arm_deadline(conn, config.write_timeout_ms);
         for stmt in stmts {
             match exec_one(conn, stmt) {
                 Ok(w) => {
@@ -795,6 +916,24 @@ mod tests {
     #[test]
     fn quoted_semicolons_allowed() {
         assert!(single_statement("SELECT 'a;b'").is_ok());
+    }
+
+    #[test]
+    fn rejects_transaction_control() {
+        for sql in [
+            "BEGIN",
+            "COMMIT",
+            "  commit ;",
+            "ROLLBACK",
+            "SAVEPOINT s",
+            "RELEASE s",
+            "-- c\nBEGIN",
+            "/*x*/ END",
+        ] {
+            assert!(single_statement(sql).is_err(), "{sql:?} should be rejected");
+        }
+        assert!(single_statement("SELECT 1").is_ok());
+        assert!(single_statement("INSERT INTO t VALUES(1)").is_ok());
     }
 
     fn temp_root(prefix: &str) -> PathBuf {
@@ -986,6 +1125,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn result_byte_cap_trips() {
+        let root = temp_root("bytes");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(
+            root.clone(),
+            DbConfig {
+                max_result_bytes: 32,
+                ..DbConfig::default()
+            },
+        );
+        writes
+            .submit("by", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            writes
+                .submit("by", "INSERT INTO t(v) VALUES('aaaaaaaaaaaaaaaa')".into(), vec![])
+                .await
+                .unwrap();
+        }
+        let no_params: Vec<Value> = vec![];
+        let err = reads.read("by", "SELECT v FROM t", &no_params).unwrap_err();
+        assert!(format!("{err:#}").contains("result exceeds"), "{err:#}");
+        let ok = reads.read("by", "SELECT v FROM t LIMIT 1", &no_params).unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn query_timeout_interrupts_runaway_read() {
         let root = temp_root("rtimeout");
         let paths = TinyPaths::from_root(root.clone());
@@ -994,7 +1164,7 @@ mod tests {
         let reads = ReadPool::test_pool(
             root.clone(),
             DbConfig {
-                query_timeout_ms: 200,
+                read_timeout_ms: 200,
                 ..DbConfig::default()
             },
         );
@@ -1025,10 +1195,10 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let writes = WriteRegistry {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            handles: Arc::new(Mutex::new(Vec::new())),
+            handles: Arc::new(Mutex::new(HashMap::new())),
             paths: Arc::new(TinyPaths::from_root(root.clone())),
             config: Arc::new(DbConfig {
-                query_timeout_ms: 200,
+                write_timeout_ms: 200,
                 ..DbConfig::default()
             }),
             stats: Arc::new(Stats::default()),

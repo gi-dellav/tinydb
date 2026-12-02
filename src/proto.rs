@@ -48,6 +48,9 @@ pub struct Response {
     /// `write_batch` payload: total statements applied in the txn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statements: Option<usize>,
+    /// `db_list` payload: every logical database name, sorted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<String>>,
 }
 
 impl Response {
@@ -64,6 +67,7 @@ impl Response {
             last_insert_rowid: None,
             stats: None,
             statements: None,
+            databases: None,
         }
     }
 
@@ -80,6 +84,7 @@ impl Response {
             last_insert_rowid: None,
             stats: None,
             statements: None,
+            databases: None,
         }
     }
 }

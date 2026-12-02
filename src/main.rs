@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod dbadmin;
 mod paths;
 mod proto;
 mod server;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry};
+use crate::dbadmin::DbAdmin;
 use crate::paths::TinyPaths;
 use crate::server::{ServerState, serve};
 use crate::stats::Stats;
@@ -47,16 +49,20 @@ async fn main() -> anyhow::Result<()> {
     let mut key_override: Option<String> = None;
     let mut bootstrap: Option<String> = None;
     let mut regen_cert = false;
-    let mut sync_full = false;
+    let mut sync_full = true;
     let mut max_rows: usize = 10_000;
-    let mut temp_store_memory = true;
-    let mut cache_mb: u64 = 64;
+    let mut temp_store_memory = false;
+    let mut cache_mb: u64 = 16;
     let mut mmap_mb: u64 = 256;
-    let mut read_pool_size: usize = 8;
+    let mut read_pool_size: usize = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4);
     let mut slow_ms: u64 = 100;
     let mut max_conns: usize = 64;
     let mut max_line_bytes: usize = 1024 * 1024;
-    let mut query_timeout_ms: u64 = 30_000;
+    // `--query-timeout-ms` overrides both; otherwise reads get 30s, writes 7.5s.
+    let mut query_timeout_ms: Option<u64> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -177,9 +183,10 @@ async fn main() -> anyhow::Result<()> {
                 let v = args.next().ok_or_else(|| {
                     anyhow::anyhow!("{}\n--query-timeout-ms needs a value", usage())
                 })?;
-                query_timeout_ms = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --query-timeout-ms '{v}'"))?;
+                query_timeout_ms = Some(
+                    v.parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --query-timeout-ms '{v}'"))?,
+                );
             }
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -199,7 +206,9 @@ async fn main() -> anyhow::Result<()> {
         slow_ms,
         max_conns,
         max_line_bytes,
-        query_timeout_ms,
+        read_timeout_ms: query_timeout_ms.unwrap_or(30_000),
+        write_timeout_ms: query_timeout_ms.unwrap_or(7_500),
+        ..DbConfig::default()
     });
 
     let mut paths = TinyPaths::resolve()?;
@@ -239,9 +248,16 @@ async fn main() -> anyhow::Result<()> {
     let paths = Arc::new(paths);
     let stats = Arc::new(Stats::default());
     let writes = WriteRegistry::new(paths.clone(), config.clone(), stats.clone());
+    let reads = ReadPool::new(paths.clone(), config.clone(), stats.clone());
     let state = ServerState {
         writes: writes.clone(),
-        reads: ReadPool::new(paths.clone(), config.clone(), stats.clone()),
+        reads: reads.clone(),
+        admin: Arc::new(DbAdmin::new(
+            paths.clone(),
+            config.clone(),
+            writes.clone(),
+            reads,
+        )),
         paths: paths.clone(),
         stats,
         config: config.clone(),
@@ -260,8 +276,14 @@ async fn main() -> anyhow::Result<()> {
     kv2(
         "max_line",
         &format!("{}B", config.max_line_bytes),
-        "query_timeout",
-        &format!("{}ms", config.query_timeout_ms),
+        "read_timeout",
+        &format!("{}ms", config.read_timeout_ms),
+    );
+    kv2(
+        "write_timeout",
+        &format!("{}ms", config.write_timeout_ms),
+        "max_result",
+        &format!("{}B", config.max_result_bytes),
     );
     println!();
     kv("tls cert", &paths.cert_file.display().to_string());
