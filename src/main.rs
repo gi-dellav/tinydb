@@ -16,7 +16,7 @@ use crate::server::{ServerState, serve};
 use crate::stats::Stats;
 
 fn usage() -> &'static str {
-    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N]"
+    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
 }
 
 #[tokio::main]
@@ -32,6 +32,9 @@ async fn main() -> anyhow::Result<()> {
     let mut mmap_mb: u64 = 256;
     let mut read_pool_size: usize = 8;
     let mut slow_ms: u64 = 100;
+    let mut max_conns: usize = 64;
+    let mut max_line_bytes: usize = 1024 * 1024;
+    let mut query_timeout_ms: u64 = 30_000;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -123,6 +126,36 @@ async fn main() -> anyhow::Result<()> {
                     .parse()
                     .map_err(|_| anyhow::anyhow!("invalid --slow-ms '{v}'"))?;
             }
+            "--max-conns" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--max-conns needs a value", usage())
+                })?;
+                max_conns = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --max-conns '{v}'"))?;
+                if max_conns == 0 || max_conns > 4096 {
+                    anyhow::bail!("--max-conns must be 1..4096");
+                }
+            }
+            "--max-line-bytes" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--max-line-bytes needs a value", usage())
+                })?;
+                max_line_bytes = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --max-line-bytes '{v}'"))?;
+                if max_line_bytes < 1024 {
+                    anyhow::bail!("--max-line-bytes must be >= 1024");
+                }
+            }
+            "--query-timeout-ms" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--query-timeout-ms needs a value", usage())
+                })?;
+                query_timeout_ms = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --query-timeout-ms '{v}'"))?;
+            }
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -139,6 +172,9 @@ async fn main() -> anyhow::Result<()> {
         mmap_mb,
         read_pool_size,
         slow_ms,
+        max_conns,
+        max_line_bytes,
+        query_timeout_ms,
     });
 
     let mut paths = TinyPaths::resolve()?;
@@ -173,16 +209,18 @@ async fn main() -> anyhow::Result<()> {
 
     let paths = Arc::new(paths);
     let stats = Arc::new(Stats::default());
+    let writes = WriteRegistry::new(paths.clone(), config.clone(), stats.clone());
     let state = ServerState {
-        writes: WriteRegistry::new(paths.clone(), config.clone(), stats.clone()),
+        writes: writes.clone(),
         reads: ReadPool::new(paths.clone(), config.clone(), stats.clone()),
         paths: paths.clone(),
         stats,
+        config: config.clone(),
     };
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     println!(
-        "tinydb listening on 0.0.0.0:{port} (root {}, sync={}, max_rows={}, temp_store={}, cache={}MB, mmap={}MB, read_pool={}, slow_ms={})",
+        "tinydb listening on 0.0.0.0:{port} (root {}, sync={}, max_rows={}, temp_store={}, cache={}MB, mmap={}MB, read_pool={}, slow_ms={}, max_conns={}, max_line={}B, query_timeout={}ms)",
         paths.root.display(),
         config.synchronous(),
         config.max_rows,
@@ -190,7 +228,47 @@ async fn main() -> anyhow::Result<()> {
         config.cache_mb,
         config.mmap_mb,
         config.read_pool_size,
-        config.slow_ms
+        config.slow_ms,
+        config.max_conns,
+        config.max_line_bytes,
+        config.query_timeout_ms
     );
-    serve(listener, acceptor, state).await
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        eprintln!("shutdown requested, draining connections...");
+        let _ = shutdown_tx.send(true);
+    });
+
+    serve(listener, acceptor, state, shutdown_rx).await?;
+
+    // Connections are drained: stop the writer threads. Each one finishes its
+    // queue, runs `PRAGMA optimize`, and exits before the process returns.
+    writes.shutdown();
+    println!("tinydb stopped");
+    Ok(())
+}
+
+/// Resolve on SIGINT or SIGTERM (the latter is what systemd sends).
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

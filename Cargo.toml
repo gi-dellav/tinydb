@@ -14,7 +14,7 @@ base64 = "0.23.1"
 dirs = "7.0.0"
 rand = "0.10.3"
 rcgen = "0.14.10"
-rusqlite = { version = "0.40.2", features = ["functions"] }
+rusqlite = { version = "0.40.2", features = ["functions", "hooks"] }
 rustls = "0.23.45"
 rustls-pemfile = "2.2.0"
 rustls-pki-types = "1.15.1"

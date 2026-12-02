@@ -77,6 +77,33 @@ fn bind_params(params: &[Value]) -> Vec<rusqlite::types::Value> {
     params.iter().map(json_to_tosql).collect()
 }
 
+/// Wall-clock deadline for a single statement, enforced by SQLite itself via a
+/// progress handler (~every 1000 VM steps). This is the only way to interrupt
+/// a runaway query: `recursive` CTEs, cartesian joins and `LIKE '%x%'` scans
+/// hold the writer mutex or a pool connection forever otherwise. Cleared on
+/// drop so pooled connections never keep a stale deadline.
+struct Deadline<'a> {
+    conn: &'a rusqlite::Connection,
+}
+
+impl Drop for Deadline<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+fn arm_deadline(conn: &rusqlite::Connection, timeout_ms: u64) -> Deadline<'_> {
+    if timeout_ms > 0 {
+        let start = std::time::Instant::now();
+        // Best-effort: a rejected handler must not fail the query.
+        let _ = conn.progress_handler(
+            1000,
+            Some(move || start.elapsed().as_millis() as u64 >= timeout_ms),
+        );
+    }
+    Deadline { conn }
+}
+
 /// Register `hash_password(text)` scalar function used for user management
 /// via `#users` (so passwords never hit disk in plaintext).
 fn register_hash_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -174,7 +201,9 @@ fn run_read(
     sql: &str,
     params: &[Value],
     max_rows: usize,
+    timeout_ms: u64,
 ) -> anyhow::Result<ReadResult> {
+    let _deadline = arm_deadline(conn, timeout_ms);
     let sql = single_statement(sql)?;
     let mut stmt = conn.prepare(&sql).context("prepare")?;
     if !stmt.readonly() {
@@ -304,9 +333,10 @@ impl ReadPool {
         let t0 = std::time::Instant::now();
         let max_rows = self.config.max_rows;
         let slow_ms = self.config.slow_ms;
+        let timeout_ms = self.config.query_timeout_ms;
         let res = (|| {
             let (conn, guard) = self.checkout(db)?;
-            let res = run_read(&conn, sql, params, max_rows);
+            let res = run_read(&conn, sql, params, max_rows, timeout_ms);
             guard.release(conn);
             res
         })();
@@ -407,6 +437,7 @@ enum WriteReq {
 #[derive(Clone)]
 pub struct WriteRegistry {
     inner: Arc<Mutex<HashMap<String, mpsc::Sender<WriteReq>>>>,
+    handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     paths: Arc<TinyPaths>,
     config: Arc<DbConfig>,
     stats: Arc<Stats>,
@@ -416,6 +447,7 @@ impl WriteRegistry {
     pub fn new(paths: Arc<TinyPaths>, config: Arc<DbConfig>, stats: Arc<Stats>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(Vec::new())),
             paths,
             config,
             stats,
@@ -426,9 +458,21 @@ impl WriteRegistry {
     fn test_registry(root: std::path::PathBuf) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(Vec::new())),
             paths: Arc::new(TinyPaths::from_root(root)),
             config: Arc::new(DbConfig::default()),
             stats: Arc::new(Stats::default()),
+        }
+    }
+
+    /// Close every write queue and join the writer threads, so each one runs
+    /// its final `PRAGMA optimize` and commits pending WAL work before the
+    /// process exits. Call only once no connection can submit anymore.
+    pub fn shutdown(&self) {
+        self.inner.lock().unwrap().clear();
+        let handles: Vec<_> = self.handles.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
         }
     }
 
@@ -446,10 +490,11 @@ impl WriteRegistry {
         let config = self.config.clone();
         let stats = self.stats.clone();
         let db_name = db.to_string();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(format!("tinydb-write-{db_name}"))
             .spawn(move || writer_loop(paths, config, stats, db_name, rx))
             .context("spawn writer thread")?;
+        self.handles.lock().unwrap().push(handle);
         Ok(tx)
     }
 
@@ -659,7 +704,11 @@ fn run_single_write(
     stmt: &WriteStmt,
 ) -> anyhow::Result<WriteResult> {
     conn.execute_batch("BEGIN IMMEDIATE").context("begin")?;
-    let step = exec_one(conn, stmt);
+    // Scoped so the deadline guard is cleared before any reopen below.
+    let step = {
+        let _deadline = arm_deadline(conn, config.query_timeout_ms);
+        exec_one(conn, stmt)
+    };
     match step {
         Ok(r) => {
             conn.execute_batch("COMMIT").context("commit")?;
@@ -692,15 +741,19 @@ fn run_batch_write(
     let mut rows_affected: usize = 0;
     let mut last_insert_rowid: i64 = 0;
     let mut step_err: Option<anyhow::Error> = None;
-    for stmt in stmts {
-        match exec_one(conn, stmt) {
-            Ok(w) => {
-                rows_affected += w.rows_affected;
-                last_insert_rowid = w.last_insert_rowid;
-            }
-            Err(e) => {
-                step_err = Some(e);
-                break;
+    // Scoped so the deadline guard is cleared before any reopen below.
+    {
+        let _deadline = arm_deadline(conn, config.query_timeout_ms);
+        for stmt in stmts {
+            match exec_one(conn, stmt) {
+                Ok(w) => {
+                    rows_affected += w.rows_affected;
+                    last_insert_rowid = w.last_insert_rowid;
+                }
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
             }
         }
     }
@@ -929,6 +982,73 @@ mod tests {
         assert!(format!("{err:#}").contains("row limit 5 exceeded"));
         let page = reads.read("cap", "SELECT * FROM t LIMIT 5 OFFSET 0", &no_params).unwrap();
         assert_eq!(page.rows.len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn query_timeout_interrupts_runaway_read() {
+        let root = temp_root("rtimeout");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(
+            root.clone(),
+            DbConfig {
+                query_timeout_ms: 200,
+                ..DbConfig::default()
+            },
+        );
+        writes
+            .submit("t", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        let no_params: Vec<Value> = vec![];
+        // Unbounded recursive CTE: without the progress-handler deadline this
+        // never returns and the pool connection is lost forever.
+        let runaway = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) \
+                       SELECT count(*) FROM c";
+        let err = reads.read("t", runaway, &no_params).unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("interrupt"),
+            "expected interrupt, got {err:#}"
+        );
+        // Deadline must be cleared for the reused connection.
+        let ok = reads.read("t", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+        assert_eq!(ok.rows[0][0], Value::from(0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn query_timeout_interrupts_runaway_write_and_writer_recovers() {
+        let root = temp_root("wtimeout");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(Vec::new())),
+            paths: Arc::new(TinyPaths::from_root(root.clone())),
+            config: Arc::new(DbConfig {
+                query_timeout_ms: 200,
+                ..DbConfig::default()
+            }),
+            stats: Arc::new(Stats::default()),
+        };
+        writes
+            .submit("t", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        let runaway = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) \
+                       INSERT INTO t(id) SELECT x FROM c";
+        let err = writes.submit("t", runaway.into(), vec![]).await.unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("interrupt"),
+            "expected interrupt, got {err:#}"
+        );
+        // Writer conn is still usable and the txn was rolled back.
+        writes
+            .submit("t", "INSERT INTO t(id) VALUES(1)".into(), vec![])
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

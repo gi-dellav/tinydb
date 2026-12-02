@@ -26,6 +26,12 @@ pub struct DbConfig {
     pub read_pool_size: usize,
     /// Log queries slower than this (ms) to stderr.
     pub slow_ms: u64,
+    /// Max concurrent client connections (0 = unlimited).
+    pub max_conns: usize,
+    /// Max bytes in one request line (bounds memory per connection).
+    pub max_line_bytes: usize,
+    /// Abort any single statement after this many ms (0 = no limit).
+    pub query_timeout_ms: u64,
 }
 
 impl Default for DbConfig {
@@ -38,6 +44,9 @@ impl Default for DbConfig {
             mmap_mb: 256,
             read_pool_size: 8,
             slow_ms: 100,
+            max_conns: 64,
+            max_line_bytes: 1024 * 1024,
+            query_timeout_ms: 30_000,
         }
     }
 }

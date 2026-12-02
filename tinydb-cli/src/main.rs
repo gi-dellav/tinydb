@@ -52,6 +52,10 @@ enum Command {
     Read(QueryArgs),
     /// Run a write query in its own transaction.
     Write(QueryArgs),
+    /// Run several statements atomically (all-or-nothing, one transaction).
+    Batch(BatchArgs),
+    /// Show server counters and latency averages.
+    Stats,
     /// Manage users (admin only; operates on the #users DB).
     Users(UsersArgs),
 }
@@ -65,6 +69,27 @@ struct QueryArgs {
     /// SQL statement (single statement only). Reads from stdin if omitted.
     #[arg(long)]
     sql: Option<String>,
+
+    /// Bind one `?` placeholder to a JSON value. Repeat for multiple params.
+    #[arg(long = "param", value_name = "JSON")]
+    params: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct BatchArgs {
+    /// Logical database name.
+    #[arg(long)]
+    db: String,
+
+    /// Statement to run inside the shared transaction. Repeat for each
+    /// statement (max 10,000). Reads one statement per line from stdin if
+    /// omitted.
+    #[arg(long = "sql")]
+    sqls: Vec<String>,
+
+    /// Bind one `?` placeholder (applies to every statement).
+    #[arg(long = "param", value_name = "JSON")]
+    params: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -116,18 +141,43 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Read(q) => {
             let sql = sql_or_stdin(q.sql)?;
-            let resp = client.request("read", &q.db, &sql).await?;
+            let params = parse_params(&q.params)?;
+            let resp = client.query("read", &q.db, &sql, &params).await?;
             print_read(&resp, cli.json)?;
         }
         Command::Write(q) => {
             let sql = sql_or_stdin(q.sql)?;
-            let resp = client.request("write", &q.db, &sql).await?;
+            let params = parse_params(&q.params)?;
+            let resp = client.query("write", &q.db, &sql, &params).await?;
             print_write(&resp, cli.json)?;
+        }
+        Command::Batch(b) => {
+            let sqls = sqls_or_stdin(b.sqls)?;
+            let params = parse_params(&b.params)?;
+            let resp = client.batch(&b.db, &sqls, &params).await?;
+            print_write(&resp, cli.json)?;
+            if !cli.json {
+                println!("{} statement(s) committed", sqls.len());
+            }
+        }
+        Command::Stats => {
+            let resp = client.send(json!({"op": "stats"})).await?;
+            check_ok(&resp)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                print_stats(&resp["stats"])?;
+            }
         }
         Command::Users(u) => match u.command {
             UsersCommand::List => {
                 let resp = client
-                    .request("read", "#users", "SELECT username, role FROM users ORDER BY username")
+                    .query(
+                        "read",
+                        "#users",
+                        "SELECT username, role FROM users ORDER BY username",
+                        &[],
+                    )
                     .await?;
                 print_read(&resp, cli.json)?;
             }
@@ -138,24 +188,30 @@ async fn main() -> anyhow::Result<()> {
                 let new_pw = a.new_password.unwrap_or_else(|| {
                     prompt_password_confirm(&format!("new password for {}: ", a.username))
                 });
-                let sql = format!(
-                    "INSERT INTO users(username, password_hash, role) VALUES({}, hash_password({}), {})",
-                    sql_quote(&a.username),
-                    sql_quote(&new_pw),
-                    sql_quote(&a.role),
-                );
-                let resp = client.request("write", "#users", &sql).await?;
+                // Bound params: usernames/passwords never reach SQL text.
+                let resp = client
+                    .query(
+                        "write",
+                        "#users",
+                        "INSERT INTO users(username, password_hash, role) \
+                         VALUES(?1, hash_password(?2), ?3)",
+                        &[json!(a.username), json!(new_pw), json!(a.role)],
+                    )
+                    .await?;
                 print_write(&resp, cli.json)?;
                 if !cli.json {
                     println!("user '{}' created with role {}", a.username, a.role);
                 }
             }
             UsersCommand::Remove { username } => {
-                let sql = format!(
-                    "DELETE FROM users WHERE username = {}",
-                    sql_quote(&username)
-                );
-                let resp = client.request("write", "#users", &sql).await?;
+                let resp = client
+                    .query(
+                        "write",
+                        "#users",
+                        "DELETE FROM users WHERE username = ?1",
+                        &[json!(username)],
+                    )
+                    .await?;
                 check_ok(&resp)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -211,9 +267,9 @@ impl Client {
     }
 
     async fn login(&mut self, user: &str, password: &str) -> anyhow::Result<String> {
-        let id = self.alloc_id();
-        let req = json!({"id": id, "op": "login", "username": user, "password": password});
-        let resp = self.roundtrip(id, &req).await?;
+        let resp = self
+            .send(json!({"op": "login", "username": user, "password": password}))
+            .await?;
         check_ok(&resp)?;
         resp["role"]
             .as_str()
@@ -221,10 +277,41 @@ impl Client {
             .ok_or_else(|| anyhow::anyhow!("login response missing role"))
     }
 
-    async fn request(&mut self, op: &str, db: &str, sql: &str) -> anyhow::Result<Value> {
+    /// Send one request, assigning the correlation id here so callers never
+    /// hand-manage it.
+    async fn send(&mut self, mut req: Value) -> anyhow::Result<Value> {
         let id = self.alloc_id();
-        let req = json!({"id": id, "op": op, "db": db, "sql": sql});
+        req["id"] = json!(id);
         self.roundtrip(id, &req).await
+    }
+
+    /// read/write with bound `?` params (never string interpolation).
+    async fn query(
+        &mut self,
+        op: &str,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+    ) -> anyhow::Result<Value> {
+        let mut req = json!({"op": op, "db": db, "sql": sql});
+        if !params.is_empty() {
+            req["params"] = json!(params);
+        }
+        self.send(req).await
+    }
+
+    /// Atomic multi-statement write. `params` bind to every statement.
+    async fn batch(
+        &mut self,
+        db: &str,
+        sqls: &[String],
+        params: &[Value],
+    ) -> anyhow::Result<Value> {
+        let mut req = json!({"op": "write_batch", "db": db, "sqls": sqls});
+        if !params.is_empty() {
+            req["params"] = json!(params);
+        }
+        self.send(req).await
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -450,8 +537,69 @@ fn sql_or_stdin(sql: Option<String>) -> anyhow::Result<String> {
     }
 }
 
-fn sql_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+/// Parse `--param` values as JSON: `--param 42`, `--param '"text"'`,
+/// `--param null`. Values are sent as bound params, never spliced into SQL.
+fn parse_params(raw: &[String]) -> anyhow::Result<Vec<Value>> {
+    raw.iter()
+        .map(|s| {
+            serde_json::from_str(s)
+                .with_context(|| format!("--param is not valid JSON: {s} (quote strings: '\"abc\"')"))
+        })
+        .collect()
+}
+
+/// `write_batch` statements: `--sql` per statement, else one per stdin line.
+fn sqls_or_stdin(sqls: Vec<String>) -> anyhow::Result<Vec<String>> {
+    if !sqls.is_empty() {
+        return Ok(sqls);
+    }
+    let stdin = std::io::stdin();
+    let mut out = Vec::new();
+    for line in stdin.lock().lines() {
+        let line = line?.trim().to_string();
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!("no statements given (pass --sql or pipe one per line via stdin)");
+    }
+    Ok(out)
+}
+
+fn print_stats(s: &Value) -> anyhow::Result<()> {
+    let int = |p: &[&str]| -> String {
+        let mut v = s;
+        for k in p {
+            v = &v[*k];
+        }
+        v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+    };
+    let avg = |p: &[&str]| -> String {
+        let mut v = s;
+        for k in p {
+            v = &v[*k];
+        }
+        v.as_f64().map(|f| format!("{f:.1}ms")).unwrap_or_else(|| "-".into())
+    };
+    println!("{:<8} {:>8} {:>7} {:>6} {:>9}", "op", "total", "errors", "slow", "avg");
+    for path in ["reads", "writes", "batches"] {
+        println!(
+            "{:<8} {:>8} {:>7} {:>6} {:>9}",
+            path,
+            int(&[path, "total"]),
+            int(&[path, "errors"]),
+            int(&[path, "slow"]),
+            avg(&[path, "avg_ms"]),
+        );
+    }
+    println!("batches: {} statements committed", int(&["batches", "statements"]));
+    println!(
+        "read_pool: {} hits, {} misses",
+        int(&["read_pool", "hits"]),
+        int(&["read_pool", "misses"])
+    );
+    Ok(())
 }
 
 fn read_line_trimmed() -> String {

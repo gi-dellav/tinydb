@@ -1,10 +1,13 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry, WriteStmt};
 use crate::paths::TinyPaths;
 use crate::proto::{Request, Response};
@@ -17,6 +20,54 @@ pub struct ServerState {
     pub writes: WriteRegistry,
     pub reads: ReadPool,
     pub stats: Arc<Stats>,
+    /// Connection limits (`max_conns`, `max_line_bytes`).
+    pub config: Arc<DbConfig>,
+}
+
+/// Read one `\n`-terminated line, refusing to buffer more than `max` bytes.
+///
+/// `BufRead::lines()` grows without bound, so a single client sending one
+/// enormous line could OOM the process. This caps per-request memory.
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> anyhow::Result<Option<String>> {
+    buf.clear();
+    let mut got_newline = false;
+    loop {
+        let (data, consumed, newline, eof) = {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                (Vec::new(), 0, false, true)
+            } else {
+                match chunk.iter().position(|&b| b == b'\n') {
+                    Some(i) => (chunk[..i].to_vec(), i + 1, true, false),
+                    None => (chunk.to_vec(), chunk.len(), false, false),
+                }
+            }
+        };
+        if buf.len() + data.len() > max {
+            anyhow::bail!("request line exceeds {max} bytes");
+        }
+        buf.extend_from_slice(&data);
+        reader.consume(consumed);
+        if newline {
+            got_newline = true;
+            break;
+        }
+        if eof {
+            break;
+        }
+    }
+    // Clean EOF with nothing read: the peer is gone. A bare "\n" still yields
+    // an (empty) line so clients may send keepalive newlines.
+    if buf.is_empty() && !got_newline {
+        return Ok(None);
+    }
+    let s = String::from_utf8(std::mem::take(buf))
+        .map_err(|_| anyhow::anyhow!("request is not valid UTF-8"))?;
+    Ok(Some(s.trim_end_matches('\r').to_string()))
 }
 
 #[derive(Debug, Default)]
@@ -29,30 +80,75 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     acceptor: TlsAcceptor,
     state: ServerState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let max_conns = state.config.max_conns;
+    let permits = Arc::new(Semaphore::new(max_conns.max(1)));
+    let active = Arc::new(AtomicUsize::new(0));
+
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            _ = shutdown.changed() => break,
+        };
+        let (stream, peer) = accepted?;
+        // Over the limit: refuse immediately instead of queueing (a queued
+        // socket still costs a task + buffers).
+        let permit = match permits.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("rejecting {peer}: max_conns={max_conns} reached");
+                drop(stream);
+                continue;
+            }
+        };
         let acceptor = acceptor.clone();
         let state = state.clone();
+        let conn_shutdown = shutdown.clone();
+        let active = active.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, &acceptor, &state).await {
+            let _permit = permit;
+            active.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = handle_connection(stream, &acceptor, &state, conn_shutdown).await {
                 eprintln!("connection {peer} closed with error: {e:#}");
             }
+            active.fetch_sub(1, Ordering::Relaxed);
         });
     }
+
+    // Grace period so in-flight requests finish before the writer threads are
+    // told to stop (they checkpoint and `PRAGMA optimize` on their way out).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while active.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
 async fn handle_connection(
     stream: TcpStream,
     acceptor: &TlsAcceptor,
     state: &ServerState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let tls: TlsStream<TcpStream> = acceptor.accept(stream).await?;
+    // The handshake must be cancellable too: a peer that opens a socket and
+    // sends nothing would otherwise hold a permit past shutdown.
+    let tls: TlsStream<TcpStream> = tokio::select! {
+        t = acceptor.accept(stream) => t?,
+        _ = shutdown.changed() => return Ok(()),
+    };
     let (reader, mut writer) = tokio::io::split(tls);
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let max_line = state.config.max_line_bytes;
     let mut session = Session::default();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = tokio::select! {
+            r = read_line_capped(&mut reader, &mut buf, max_line) => r?,
+            _ = shutdown.changed() => return Ok(()),
+        };
+        let Some(line) = line else { return Ok(()) };
         if line.trim().is_empty() {
             continue;
         }
@@ -64,7 +160,6 @@ async fn handle_connection(
         out.push('\n');
         writer.write_all(out.as_bytes()).await?;
     }
-    Ok(())
 }
 
 async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> Response {
@@ -207,7 +302,12 @@ async fn op_write_batch(req: Request, session: &Session, state: &ServerState) ->
     let Some(sqls) = req.sqls else {
         return Response::err(req.id, "write_batch requires sqls: array of SQL strings");
     };
-    let stmts: Vec<WriteStmt> = sqls.into_iter().map(|s| WriteStmt::new(s, vec![])).collect();
+    // `params`, when present, bind to every statement in the batch.
+    let params = req.params.unwrap_or_default();
+    let stmts: Vec<WriteStmt> = sqls
+        .into_iter()
+        .map(|s| WriteStmt::new(s, params.clone()))
+        .collect();
     match state.writes.submit_batch(&db, stmts).await {
         Ok(b) => {
             let mut resp = Response::ok(req.id);
@@ -227,4 +327,41 @@ async fn op_stats(req: Request, session: &Session, state: &ServerState) -> Respo
     let mut resp = Response::ok(req.id);
     resp.stats = Some(state.stats.snapshot());
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn read_line_capped_frames_lines() {
+        let data: &[u8] = b"abc\ndef\n\n";
+        let mut r = BufReader::new(data);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, 16).await.unwrap().as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, 16).await.unwrap().as_deref(),
+            Some("def")
+        );
+        // A bare newline is a (empty) line, not EOF: keepalives stay legal.
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, 16).await.unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(read_line_capped(&mut r, &mut buf, 16).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_enforces_limit() {
+        let data: &[u8] = b"0123456789012345678901234567890\n";
+        let mut r = BufReader::new(data);
+        let mut buf = Vec::new();
+        assert!(read_line_capped(&mut r, &mut buf, 8).await.is_err());
+        // Nothing past the cap is ever buffered, so memory stays bounded.
+        assert!(buf.len() <= 8, "buffered {} bytes", buf.len());
+    }
 }

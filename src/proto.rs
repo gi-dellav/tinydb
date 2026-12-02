@@ -18,8 +18,7 @@ pub struct Request {
     #[serde(default)]
     pub params: Option<Vec<Value>>,
     /// Statements for `write_batch` (each single-statement, `;`-free).
-    /// Per-statement params are not supported in v1; use `?` placeholders
-    /// only via the single-statement `params` field.
+    /// If `params` is also set, its values bind to *every* statement.
     #[serde(default)]
     pub sqls: Option<Vec<String>>,
 }
