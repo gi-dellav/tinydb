@@ -1,42 +1,70 @@
-use std::io::{BufRead, Write as _};
+use std::io::{BufRead, IsTerminal, Write as _};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio_rustls::TlsConnector;
+
+mod pinned;
+mod store;
+
+use pinned::PinnedCert;
+use store::{DEFAULT_PORT, Profile, Store};
 
 /// tinydb command-line client.
 ///
 /// Talks to a tinydb server over TLS (newline-delimited JSON protocol).
-/// Credentials can be passed via flags or env vars (TINYDB_USER/TINYDB_PASS);
-/// if the password is missing it is prompted on stdin without echo.
+///
+/// A server is saved once with `tinydb-cli server add NAME --host HOST:PORT`:
+/// that pins the server certificate and stores the credentials in the OS
+/// keyring. Later runs need neither a certificate flag nor a password.
 #[derive(Debug, Parser)]
 #[command(name = "tinydb-cli", version, about = "tinydb command-line client")]
 struct Cli {
-    /// Server host (default 127.0.0.1).
-    #[arg(long, default_value = "127.0.0.1", global = true)]
-    host: String,
+    /// Saved server to connect to (or env TINYDB_SERVER). Defaults to the
+    /// server marked with `server default`, else to host:port.
+    #[arg(long, global = true, env = "TINYDB_SERVER")]
+    server: Option<String>,
 
-    /// Server port (default 4777).
-    #[arg(long, default_value_t = 4777, global = true)]
-    port: u16,
+    /// Server host, or host:port (overrides the saved server's host).
+    #[arg(long, global = true)]
+    host: Option<String>,
 
-    /// Username (or env TINYDB_USER).
+    /// Server port (overrides the saved server's port).
+    #[arg(long, global = true)]
+    port: Option<u16>,
+
+    /// Username (or env TINYDB_USER; else the saved one, else prompted).
     #[arg(long, global = true, env = "TINYDB_USER")]
     user: Option<String>,
 
-    /// Password (or env TINYDB_PASS). Prompted on stdin if missing.
+    /// Password (or env TINYDB_PASS; else the saved one, else prompted).
     #[arg(long, global = true, env = "TINYDB_PASS")]
     password: Option<String>,
 
-    /// Path to a PEM file with the server's self-signed cert to trust.
-    /// If omitted and --insecure is not given, tries ~/.tinydb/certs/cert.pem.
+    /// Pin the certificate in this PEM file (overrides the saved pin).
     #[arg(long, global = true)]
     trust_cert: Option<String>,
 
-    /// Skip server certificate verification (testing only).
+    /// Fetch and pin the certificate the server presents (trust on first
+    /// use). Only needed the first time; combine with --fingerprint to
+    /// compare it out-of-band.
+    #[arg(long, global = true)]
+    fetch_cert: bool,
+
+    /// Expected certificate fingerprint for --fetch-cert, e.g. the
+    /// `sha256:...` line the server prints at startup.
+    #[arg(long, global = true)]
+    fingerprint: Option<String>,
+
+    /// Skip certificate verification (testing only; nothing is saved).
     #[arg(long, global = true)]
     insecure: bool,
+
+    /// Do not save host/certificate/credentials of this connection.
+    #[arg(long, global = true)]
+    no_save: bool,
 
     /// Output raw JSON responses instead of tables.
     #[arg(long, global = true)]
@@ -58,6 +86,8 @@ enum Command {
     Stats,
     /// Manage users (admin only; operates on the #users DB).
     Users(UsersArgs),
+    /// Manage saved servers (pinned certificate + credentials).
+    Server(ServerArgs),
 }
 
 #[derive(Debug, Args)]
@@ -102,7 +132,7 @@ struct UsersArgs {
 enum UsersCommand {
     /// List users (username + role).
     List,
-    /// Create a user. Password via --password, env TINYDB_NEW_PASS, or prompt.
+    /// Create a user. Password via --new-password, env TINYDB_NEW_PASS, or prompt.
     Add(AddUserArgs),
     /// Remove a user.
     Remove { username: String },
@@ -119,23 +149,78 @@ struct AddUserArgs {
     new_password: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct ServerArgs {
+    #[command(subcommand)]
+    command: ServerCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
+    /// Add or update a server: pin its certificate and save the credentials.
+    Add(AddServerArgs),
+    /// List saved servers.
+    List,
+    /// Show one saved server (the password is never printed).
+    Show { name: String },
+    /// Forget a server: pinned certificate and credentials are deleted.
+    Remove { name: String },
+    /// Make NAME the server used when --server is not given.
+    Default { name: String },
+}
+
+#[derive(Debug, Args)]
+struct AddServerArgs {
+    name: String,
+    /// host[:port] (defaults to the saved host, else 127.0.0.1).
+    #[arg(long)]
+    host: Option<String>,
+    /// Server port (defaults to the saved port, else 4777).
+    #[arg(long)]
+    port: Option<u16>,
+    /// Username (or env TINYDB_USER; else the saved one, else prompted).
+    #[arg(long, env = "TINYDB_USER")]
+    user: Option<String>,
+    /// Password (or env TINYDB_PASS; else the saved one, else prompted).
+    #[arg(long, env = "TINYDB_PASS")]
+    password: Option<String>,
+    /// Pin this PEM file instead of fetching the certificate from the server.
+    #[arg(long)]
+    cert: Option<String>,
+    /// Expected fingerprint of the fetched certificate (out-of-band check).
+    #[arg(long)]
+    fingerprint: Option<String>,
+    /// Do not verify the certificate at all (testing only; nothing is pinned).
+    #[arg(long)]
+    insecure: bool,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let user = cli.user.clone().unwrap_or_else(|| {
-        eprint!("user: ");
-        std::io::stderr().flush().ok();
-        read_line_trimmed()
-    });
-    let password = cli.password.clone().unwrap_or_else(prompt_password);
+    let store = Store::open();
 
-    let mut client = Client::connect(&cli).await?;
+    if let Command::Server(args) = &cli.command {
+        return handle_server(&store, args).await;
+    }
+
+    let target = resolve(&cli, &store).await?;
+    let name = target.profile_name.clone();
+    let mut client = Client::connect(&target.host, target.port, target.tls).await?;
     let role = client
-        .login(&user, &password)
+        .login(&target.user, &target.password)
         .await
         .context("login failed")?;
     if !cli.json {
-        eprintln!("logged in as {user} ({role})");
+        if target.password_from_store {
+            eprintln!("using saved credentials for '{name}'");
+        }
+        eprintln!("logged in as {} ({role})", target.user);
+    }
+
+    // Remember host, pinned cert, user and password for the next run.
+    if !cli.no_save && !cli.insecure && store.get(&name)? != Some(target.profile.clone()) {
+        store.put(&name, &target.profile)?;
     }
 
     let as_json = cli.json;
@@ -148,6 +233,417 @@ async fn main() -> anyhow::Result<()> {
     }
     result
 }
+
+// ---------------------------------------------------------------------------
+// Target resolution: saved server + flags -> concrete connection.
+// ---------------------------------------------------------------------------
+
+struct Target {
+    /// Key the profile is saved under (a name, or "host:port" when ad-hoc).
+    profile_name: String,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    /// The password came from the store, not from a flag or a prompt.
+    password_from_store: bool,
+    profile: Profile,
+    tls: rustls::ClientConfig,
+}
+
+async fn resolve(cli: &Cli, store: &Store) -> anyhow::Result<Target> {
+    let (flag_host, flag_port) = match cli.host.as_deref() {
+        Some(h) => split_host_port(h),
+        None => (None, None),
+    };
+    let flag_or_cli_port = cli.port.or(flag_port);
+
+    // Which saved profile are we talking about?
+    let (profile_name, saved) = match &cli.server {
+        Some(name) => match store.get(name)? {
+            Some(p) => (name.clone(), Some(p)),
+            None => anyhow::bail!(
+                "unknown server '{name}' (see `tinydb-cli server list`; add it with \
+                 `tinydb-cli server add {name} --host HOST[:PORT]`)"
+            ),
+        },
+        None => {
+            // A --host flag identifies a server by host:port (which is what
+            // ad-hoc connections are saved as).
+            let by_host = match (&flag_host, flag_or_cli_port) {
+                (Some(h), p) => store.get(&format!("{}:{}", h, p.unwrap_or(DEFAULT_PORT)))?,
+                _ => None,
+            };
+            match by_host {
+                Some(p) => (logical_name(&flag_host, flag_or_cli_port), Some(p)),
+                None if cli.host.is_some() => (logical_name(&flag_host, flag_or_cli_port), None),
+                None => match store.default_server()? {
+                    Some(d) => (d.clone(), store.get(&d)?),
+                    None => (logical_name(&flag_host, flag_or_cli_port), None),
+                },
+            }
+        }
+    };
+
+    let host = flag_host
+        .or_else(|| saved.as_ref().map(|p| p.host.clone()))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = flag_or_cli_port
+        .or_else(|| saved.as_ref().map(|p| p.port))
+        .unwrap_or(DEFAULT_PORT);
+
+    // Certificate: --insecure > --trust-cert > saved pin > explicit fetch >
+    // the local server's cert.pem (convenience for 127.0.0.1).
+    let want_fetch = cli.fetch_cert || cli.fingerprint.is_some();
+    let cert_pem = if cli.insecure {
+        None
+    } else if let Some(path) = &cli.trust_cert {
+        Some(read_pem_file(path)?)
+    } else if let Some(pem) = saved.as_ref().and_then(|p| p.cert_pem.clone()) {
+        Some(pem)
+    } else if want_fetch {
+        let der = fetch_cert(&host, port).await?;
+        let fingerprint = pinned::fingerprint(&der);
+        check_fingerprint(cli.fingerprint.as_deref(), &fingerprint)?;
+        eprintln!("pinned {fingerprint} for {host}:{port}");
+        Some(der_to_pem(&der))
+    } else if let Some(path) = default_cert_path().filter(|p| p.exists()) {
+        Some(read_pem_file(&path.to_string_lossy())?)
+    } else {
+        anyhow::bail!(
+            "no pinned certificate for {host}:{port}\n  \
+             first run: add --fetch-cert (optionally with --fingerprint sha256:...), \
+             or run `tinydb-cli server add NAME --host {host}:{port}`"
+        )
+    };
+    let tls = tls_config(cert_pem.as_deref(), cli.insecure)?;
+
+    let user = cli
+        .user
+        .clone()
+        .or_else(|| saved.as_ref().and_then(|p| p.user.clone()))
+        .unwrap_or_else(|| {
+            eprint!("user: ");
+            std::io::stderr().flush().ok();
+            read_line_trimmed()
+        });
+    let saved_password = saved.as_ref().and_then(|p| p.password.clone());
+    let password_from_store = cli.password.is_none() && saved_password.is_some();
+    let password = cli
+        .password
+        .clone()
+        .or(saved_password)
+        .unwrap_or_else(|| prompt_password(&format!("password for {user}@{host}: ")));
+
+    let profile = Profile {
+        host: host.clone(),
+        port,
+        user: Some(user.clone()),
+        password: Some(password.clone()),
+        cert_pem,
+    };
+
+    Ok(Target {
+        profile_name,
+        host,
+        port,
+        user,
+        password,
+        password_from_store,
+        profile,
+        tls,
+    })
+}
+
+/// Profile key used for connections that were not given a name.
+fn logical_name(host: &Option<String>, port: Option<u16>) -> String {
+    format!(
+        "{}:{}",
+        host.clone().unwrap_or_else(|| "127.0.0.1".to_string()),
+        port.unwrap_or(DEFAULT_PORT)
+    )
+}
+
+/// `db.lan:4777` -> (Some("db.lan"), Some(4777)); a tail that is not a port
+/// stays part of the name.
+fn split_host_port(s: &str) -> (Option<String>, Option<u16>) {
+    match s.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => match port.parse::<u16>()
+        {
+            Ok(p) => (Some(host.to_string()), Some(p)),
+            Err(_) => (Some(s.to_string()), None),
+        },
+        _ => (Some(s.to_string()), None),
+    }
+}
+
+fn tls_config(cert_pem: Option<&str>, insecure: bool) -> anyhow::Result<rustls::ClientConfig> {
+    if insecure {
+        eprintln!("warning: --insecure skips certificate verification; testing only");
+        return Ok(pinned::insecure_config());
+    }
+    let pem = cert_pem.ok_or_else(|| anyhow::anyhow!("no pinned certificate"))?;
+    Ok(PinnedCert::from_bytes(pem.as_bytes())?.client_config())
+}
+
+fn default_cert_path() -> Option<std::path::PathBuf> {
+    let root = match std::env::var("TINYDB_ROOT") {
+        Ok(r) => std::path::PathBuf::from(r),
+        Err(_) => dirs::home_dir()?.join(".tinydb"),
+    };
+    Some(root.join("certs").join("cert.pem"))
+}
+
+fn read_pem_file(path: &str) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    if !text.contains("BEGIN CERTIFICATE") {
+        anyhow::bail!("{path} does not contain a PEM certificate");
+    }
+    Ok(text)
+}
+
+/// Compare an out-of-band fingerprint with the fetched one. Accepts
+/// `sha256:<hex>` as well as bare (colon-separated) hex.
+fn check_fingerprint(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let want = expected
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(expected.trim())
+        .replace(':', "")
+        .to_ascii_lowercase();
+    let got = actual.trim_start_matches("sha256:");
+    if want != got {
+        anyhow::bail!("fingerprint mismatch: expected {expected}, server presented {actual}");
+    }
+    Ok(())
+}
+
+/// Connect without verification and return the certificate the server
+/// presents (DER). Used to pin a server on first contact.
+async fn fetch_cert(host: &str, port: u16) -> anyhow::Result<Vec<u8>> {
+    let connector = TlsConnector::from(std::sync::Arc::new(pinned::insecure_config()));
+    let tcp = tokio::net::TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("connect to {host}:{port}"))?;
+    let server_name = host
+        .to_string()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid host name '{host}'"))?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .context("TLS handshake")?;
+    let (_, conn) = tls.get_ref();
+    let cert = conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or_else(|| anyhow::anyhow!("server presented no certificate"))?;
+    Ok(cert.as_ref().to_vec())
+}
+
+fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `server` subcommand
+// ---------------------------------------------------------------------------
+
+async fn handle_server(store: &Store, args: &ServerArgs) -> anyhow::Result<()> {
+    match &args.command {
+        ServerCommand::Add(a) => add_server(store, a).await,
+        ServerCommand::List => {
+            let names = store.names()?;
+            let default = store.default_server()?;
+            if names.is_empty() {
+                println!(
+                    "no servers saved\n  add one: tinydb-cli server add NAME --host HOST[:PORT]"
+                );
+                return Ok(());
+            }
+            println!(
+                "{:<1} {:<20} {:<28} {:>6} {:<12} {:<24} PASSWORD",
+                "", "NAME", "HOST", "PORT", "USER", "CERT"
+            );
+            for name in names {
+                let Some(p) = store.get(&name)? else { continue };
+                let mark = if default.as_deref() == Some(name.as_str()) {
+                    "*"
+                } else {
+                    ""
+                };
+                let cert = match p.cert_pem.as_deref() {
+                    Some(pem) => match PinnedCert::from_bytes(pem.as_bytes()) {
+                        Ok(pin) => short_fingerprint(pin.fingerprint()),
+                        Err(_) => "(invalid)".to_string(),
+                    },
+                    None => "(none)".to_string(),
+                };
+                println!(
+                    "{:<1} {:<20} {:<28} {:>6} {:<12} {:<24} {}",
+                    mark,
+                    name,
+                    p.host,
+                    p.port,
+                    p.user.unwrap_or_else(|| "-".into()),
+                    cert,
+                    if p.password.is_some() { "saved" } else { "-" }
+                );
+            }
+            eprintln!("\ncredentials stored in: {}", store.backend_name());
+            Ok(())
+        }
+        ServerCommand::Show { name } => {
+            let Some(p) = store.get(name)? else {
+                anyhow::bail!("no saved server '{name}'");
+            };
+            println!("name:     {name}");
+            println!("host:     {}:{}", p.host, p.port);
+            println!("user:     {}", p.user.as_deref().unwrap_or("(not saved)"));
+            println!(
+                "password: {}",
+                if p.password.is_some() {
+                    "(saved)"
+                } else {
+                    "(not saved)"
+                }
+            );
+            match p.cert_pem.as_deref() {
+                Some(pem) => {
+                    let pin = PinnedCert::from_bytes(pem.as_bytes())?;
+                    println!("cert:     {}", pin.fingerprint());
+                }
+                None => println!("cert:     (none, use --fetch-cert)"),
+            }
+            println!(
+                "default:  {}",
+                if store.default_server()?.as_deref() == Some(name) {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            println!("stored:   {}", store.backend_name());
+            Ok(())
+        }
+        ServerCommand::Remove { name } => {
+            if store.get(name)?.is_none() {
+                anyhow::bail!("no saved server '{name}'");
+            }
+            store.remove(name)?;
+            println!("removed '{name}'");
+            Ok(())
+        }
+        ServerCommand::Default { name } => {
+            if store.get(name)?.is_none() {
+                anyhow::bail!("no saved server '{name}'");
+            }
+            store.set_default(Some(name))?;
+            println!("default server is now '{name}'");
+            Ok(())
+        }
+    }
+}
+
+async fn add_server(store: &Store, a: &AddServerArgs) -> anyhow::Result<()> {
+    let name = a.name.clone();
+    let existing = store.get(&name)?;
+    let (flag_host, flag_port) = match a.host.as_deref() {
+        Some(h) => split_host_port(h),
+        None => (None, None),
+    };
+    let host = flag_host
+        .or_else(|| existing.as_ref().map(|p| p.host.clone()))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = a
+        .port
+        .or(flag_port)
+        .or_else(|| existing.as_ref().map(|p| p.port))
+        .unwrap_or(DEFAULT_PORT);
+
+    let user = a
+        .user
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|p| p.user.clone()))
+        .unwrap_or_else(|| {
+            eprint!("user: ");
+            std::io::stderr().flush().ok();
+            read_line_trimmed()
+        });
+    let password = a
+        .password
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|p| p.password.clone()))
+        .unwrap_or_else(|| prompt_password(&format!("password for {user}@{host}: ")));
+
+    let cert_pem = if a.insecure {
+        eprintln!("warning: --insecure: no certificate pinned for '{name}'");
+        None
+    } else if let Some(path) = &a.cert {
+        Some(read_pem_file(path)?)
+    } else {
+        let der = fetch_cert(&host, port)
+            .await
+            .with_context(|| format!("fetch certificate from {host}:{port}"))?;
+        let fingerprint = pinned::fingerprint(&der);
+        check_fingerprint(a.fingerprint.as_deref(), &fingerprint)?;
+        println!("pinned {fingerprint} from {host}:{port}");
+        Some(der_to_pem(&der))
+    };
+
+    // Verify the credentials before saving anything, so a typo cannot leave a
+    // broken profile behind.
+    let tls = tls_config(cert_pem.as_deref(), a.insecure)?;
+    let mut client = Client::connect(&host, port, tls).await?;
+    let role = client
+        .login(&user, &password)
+        .await
+        .context("login failed; nothing saved")?;
+    let _ = client.close().await;
+
+    store.put(
+        &name,
+        &Profile {
+            host: host.clone(),
+            port,
+            user: Some(user.clone()),
+            password: Some(password),
+            cert_pem,
+        },
+    )?;
+    let is_default = match store.default_server()? {
+        Some(_) => false,
+        None => {
+            store.set_default(Some(&name))?;
+            true
+        }
+    };
+    println!(
+        "saved server '{name}' -> {host}:{port} as {user} ({role}){}",
+        if is_default { " [default]" } else { "" }
+    );
+    Ok(())
+}
+
+fn short_fingerprint(fingerprint: &str) -> String {
+    let hex = fingerprint.trim_start_matches("sha256:");
+    format!("sha256:{}…", &hex[..16.min(hex.len())])
+}
+
+// ---------------------------------------------------------------------------
+// Command execution
+// ---------------------------------------------------------------------------
 
 async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow::Result<()> {
     match command {
@@ -172,6 +668,8 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                 println!("{} statement(s) committed", sqls.len());
             }
         }
+        // Handled before connecting.
+        Command::Server(_) => {}
         Command::Stats => {
             let resp = client.send(json!({"op": "stats"})).await?;
             check_ok(&resp)?;
@@ -198,7 +696,7 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                     anyhow::bail!("role must be Standard or Admin");
                 }
                 let new_pw = a.new_password.unwrap_or_else(|| {
-                    prompt_password_confirm(&format!("new password for {}: ", a.username))
+                    prompt_password(&format!("new password for {}: ", a.username))
                 });
                 // Bound params: usernames/passwords never reach SQL text.
                 let resp = client
@@ -254,18 +752,15 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(cli: &Cli) -> anyhow::Result<Self> {
-        let tls_config = build_tls_config(cli).context("TLS setup")?;
-        let connector =
-            tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
-        let stream = tokio::net::TcpStream::connect((cli.host.as_str(), cli.port))
+    async fn connect(host: &str, port: u16, tls: rustls::ClientConfig) -> anyhow::Result<Self> {
+        let connector = TlsConnector::from(std::sync::Arc::new(tls));
+        let stream = tokio::net::TcpStream::connect((host, port))
             .await
-            .with_context(|| format!("connect to {}:{}", cli.host, cli.port))?;
-        let server_name = cli
-            .host
-            .clone()
+            .with_context(|| format!("connect to {host}:{port}"))?;
+        let server_name = host
+            .to_string()
             .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid host name"))?;
+            .map_err(|_| anyhow::anyhow!("invalid host name '{host}'"))?;
         let tls = connector
             .connect(server_name, stream)
             .await
@@ -362,90 +857,6 @@ fn check_ok(resp: &Value) -> anyhow::Result<()> {
     }
     let err = resp["error"].as_str().unwrap_or("unknown error");
     anyhow::bail!("{err}")
-}
-
-fn build_tls_config(cli: &Cli) -> anyhow::Result<rustls::ClientConfig> {
-    if cli.insecure {
-        return danger_no_verify();
-    }
-    let cert_path = match &cli.trust_cert {
-        Some(p) => Some(p.clone()),
-        None => default_cert_path(),
-    };
-    match cert_path {
-        Some(p) if std::path::Path::new(&p).exists() => {
-            let pem = std::fs::read(&p).with_context(|| format!("read {p}"))?;
-            let certs: Vec<_> = rustls_pemfile::certs(&mut pem.as_slice())
-                .collect::<Result<_, _>>()
-                .context("parse trusted cert")?;
-            if certs.is_empty() {
-                anyhow::bail!("no certificates in {p}");
-            }
-            let mut roots = rustls::RootCertStore::empty();
-            for c in certs {
-                roots.add(c)?;
-            }
-            Ok(rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth())
-        }
-        _ => {
-            if cli.trust_cert.is_some() {
-                anyhow::bail!("trusted cert file not found");
-            }
-            anyhow::bail!(
-                "no trusted cert: pass --trust-cert PATH (server ~/.tinydb/certs/cert.pem) or --insecure for testing"
-            )
-        }
-    }
-}
-
-fn default_cert_path() -> Option<String> {
-    dirs::home_dir().map(|h| {
-        h.join(".tinydb").join("certs").join("cert.pem").display().to_string()
-    })
-}
-
-fn danger_no_verify() -> anyhow::Result<rustls::ClientConfig> {
-    #[derive(Debug)]
-    struct NoVerify;
-    impl rustls::client::danger::ServerCertVerifier for NoVerify {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &rustls_pki_types::CertificateDer<'_>,
-            _intermediates: &[rustls_pki_types::CertificateDer<'_>],
-            _server_name: &rustls_pki_types::ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: rustls_pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls_pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls_pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::aws_lc_rs::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-    Ok(rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
-        .with_no_client_auth())
 }
 
 // ---------------------------------------------------------------------------
@@ -627,14 +1038,68 @@ fn read_line_trimmed() -> String {
     s.trim().to_string()
 }
 
-fn prompt_password() -> String {
-    eprint!("password: ");
+/// Prompt for a secret: echo suppressed on a terminal, plain read when stdin
+/// is a pipe (scripts, tests).
+fn prompt_password(prompt: &str) -> String {
+    if std::io::stdin().is_terminal()
+        && let Ok(s) = rpassword::prompt_password(prompt)
+    {
+        return s;
+    }
+    eprint!("{prompt}");
     std::io::stderr().flush().ok();
     read_line_trimmed()
 }
 
-fn prompt_password_confirm(prompt: &str) -> String {
-    eprint!("{prompt}");
-    std::io::stderr().flush().ok();
-    read_line_trimmed()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_host_and_port() {
+        assert_eq!(
+            split_host_port("db.lan:5000"),
+            (Some("db.lan".to_string()), Some(5000))
+        );
+        assert_eq!(split_host_port("db.lan"), (Some("db.lan".to_string()), None));
+        assert_eq!(
+            split_host_port("127.0.0.1"),
+            (Some("127.0.0.1".to_string()), None)
+        );
+        // A non-numeric tail is part of the name.
+        assert_eq!(
+            split_host_port("db.lan:x"),
+            (Some("db.lan:x".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn fingerprint_comparison() {
+        let fp = "sha256:00112233445566778899aabbccddeeff";
+        let hex = "00112233445566778899aabbccddeeff";
+        assert!(check_fingerprint(None, fp).is_ok());
+        assert!(check_fingerprint(Some(fp), fp).is_ok());
+        assert!(check_fingerprint(Some(hex), fp).is_ok());
+        assert!(check_fingerprint(Some(&hex.to_uppercase()), fp).is_ok());
+        assert!(check_fingerprint(Some("sha256:deadbeef"), fp).is_err());
+    }
+
+    #[test]
+    fn pem_roundtrip() {
+        let der: Vec<u8> = (0..200u8).collect();
+        let pem = der_to_pem(&der);
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(pem.trim_end().ends_with("-----END CERTIFICATE-----"));
+        let parsed = PinnedCert::from_bytes(pem.as_bytes()).unwrap();
+        assert_eq!(parsed.der(), der.as_slice());
+    }
+
+    #[test]
+    fn adhoc_profile_names_are_host_port() {
+        assert_eq!(
+            logical_name(&Some("db.lan".to_string()), None),
+            "db.lan:4777"
+        );
+        assert_eq!(logical_name(&None, Some(5000)), "127.0.0.1:5000");
+    }
 }

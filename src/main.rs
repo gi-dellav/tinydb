@@ -16,7 +16,7 @@ use crate::server::{ServerState, serve};
 use crate::stats::Stats;
 
 fn usage() -> &'static str {
-    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
+    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
 }
 
 #[tokio::main]
@@ -25,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
     let mut cert_override: Option<String> = None;
     let mut key_override: Option<String> = None;
     let mut bootstrap: Option<String> = None;
+    let mut regen_cert = false;
     let mut sync_full = false;
     let mut max_rows: usize = 10_000;
     let mut temp_store_memory = true;
@@ -56,6 +57,9 @@ async fn main() -> anyhow::Result<()> {
                     args.next()
                         .ok_or_else(|| anyhow::anyhow!("{}\n--key needs a value", usage()))?,
                 );
+            }
+            "--regen-cert" => {
+                regen_cert = true;
             }
             "--bootstrap-admin" => {
                 bootstrap = Some(
@@ -204,8 +208,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let tls_config = tls::load_or_generate(&paths)?;
+    let tls_config = tls::load_or_generate(&paths, regen_cert)?;
     let acceptor = tls::acceptor(tls_config);
+    println!(
+        "tls cert {} {}\n         ^ clients pin this fingerprint: \
+         `tinydb-cli server add NAME --host HOST:PORT` fetches and pins it",
+        paths.cert_file.display(),
+        tls::cert_fingerprint(&paths)?
+    );
 
     let paths = Arc::new(paths);
     let stats = Arc::new(Stats::default());

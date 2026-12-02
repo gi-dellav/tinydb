@@ -7,9 +7,10 @@ use tokio_rustls::TlsAcceptor;
 use crate::paths::TinyPaths;
 
 /// Load TLS config from existing cert/key, or auto-generate a self-signed
-/// pair with rcgen on first boot.
-pub fn load_or_generate(paths: &TinyPaths) -> anyhow::Result<Arc<ServerConfig>> {
-    if !paths.cert_file.exists() || !paths.key_file.exists() {
+/// pair with rcgen on first boot. `regen` forces a fresh pair (rotates the
+/// identity, so every pinned client has to re-pin).
+pub fn load_or_generate(paths: &TinyPaths, regen: bool) -> anyhow::Result<Arc<ServerConfig>> {
+    if regen || !paths.cert_file.exists() || !paths.key_file.exists() {
         generate_self_signed(paths)?;
     }
     let cert_pem = std::fs::read(&paths.cert_file).context("read cert.pem")?;
@@ -31,6 +32,30 @@ pub fn load_or_generate(paths: &TinyPaths) -> anyhow::Result<Arc<ServerConfig>> 
         .with_single_cert(certs, key)
         .context("build rustls server config")?;
     Ok(Arc::new(config))
+}
+
+/// `sha256:<hex>` over a certificate's DER bytes: the stable public identity
+/// a client pins out-of-band (same idea as SSH host key fingerprints).
+pub fn fingerprint(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(der);
+    let mut out = String::with_capacity(7 + digest.len() * 2);
+    out.push_str("sha256:");
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Fingerprint of the certificate currently served from `paths.cert_file`.
+pub fn cert_fingerprint(paths: &TinyPaths) -> anyhow::Result<String> {
+    let pem = std::fs::read(&paths.cert_file).context("read cert.pem")?;
+    let cert = rustls_pemfile::certs(&mut pem.as_slice())
+        .next()
+        .transpose()
+        .context("parse cert.pem")?
+        .ok_or_else(|| anyhow::anyhow!("no certificates found in cert.pem"))?;
+    Ok(fingerprint(cert.as_ref()))
 }
 
 fn generate_self_signed(paths: &TinyPaths) -> anyhow::Result<()> {
@@ -67,4 +92,54 @@ fn generate_self_signed(paths: &TinyPaths) -> anyhow::Result<()> {
 
 pub fn acceptor(config: Arc<ServerConfig>) -> TlsAcceptor {
     TlsAcceptor::from(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_paths(tag: &str) -> TinyPaths {
+        let root = std::env::temp_dir().join(format!(
+            "tinydb-tls-{}-{tag}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        TinyPaths::from_root(root)
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_prefixed() {
+        let a = fingerprint(b"hello");
+        assert_eq!(a, fingerprint(b"hello"));
+        assert_ne!(a, fingerprint(b"hello!"));
+        assert!(a.starts_with("sha256:"));
+        // 64 hex chars of digest.
+        assert_eq!(a.len(), "sha256:".len() + 64);
+    }
+
+    #[test]
+    fn generated_cert_fingerprint_matches_served_file() {
+        let paths = temp_paths("gen");
+        load_or_generate(&paths, true).unwrap();
+        let fp = cert_fingerprint(&paths).unwrap();
+        assert!(fp.starts_with("sha256:"));
+        // Reloading does not regenerate: same identity.
+        let config = load_or_generate(&paths, false).unwrap();
+        assert!(Arc::strong_count(&config) >= 1);
+        assert_eq!(cert_fingerprint(&paths).unwrap(), fp);
+        let _ = std::fs::remove_dir_all(PathBuf::from(&paths.root));
+    }
+
+    #[test]
+    fn regen_rotates_identity() {
+        let paths = temp_paths("regen");
+        load_or_generate(&paths, false).unwrap();
+        let first = cert_fingerprint(&paths).unwrap();
+        load_or_generate(&paths, true).unwrap();
+        let second = cert_fingerprint(&paths).unwrap();
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(PathBuf::from(&paths.root));
+    }
 }
