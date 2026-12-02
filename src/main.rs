@@ -3,6 +3,7 @@ mod db;
 mod paths;
 mod proto;
 mod server;
+mod stats;
 mod tls;
 mod users;
 
@@ -12,9 +13,10 @@ use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry};
 use crate::paths::TinyPaths;
 use crate::server::{ServerState, serve};
+use crate::stats::Stats;
 
 fn usage() -> &'static str {
-    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file]"
+    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N]"
 }
 
 #[tokio::main]
@@ -26,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
     let mut sync_full = false;
     let mut max_rows: usize = 10_000;
     let mut temp_store_memory = true;
+    let mut cache_mb: u64 = 64;
+    let mut mmap_mb: u64 = 256;
+    let mut read_pool_size: usize = 8;
+    let mut slow_ms: u64 = 100;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -76,6 +82,47 @@ async fn main() -> anyhow::Result<()> {
                     _ => anyhow::bail!("{}\n--temp-store wants memory|file", usage()),
                 };
             }
+            "--cache-mb" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--cache-mb needs a value", usage())
+                })?;
+                cache_mb = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --cache-mb '{v}'"))?;
+                if cache_mb == 0 || cache_mb > 4096 {
+                    anyhow::bail!("--cache-mb must be 1..4096");
+                }
+            }
+            "--mmap-mb" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--mmap-mb needs a value", usage())
+                })?;
+                mmap_mb = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --mmap-mb '{v}'"))?;
+                if mmap_mb > 8192 {
+                    anyhow::bail!("--mmap-mb must be 0..8192");
+                }
+            }
+            "--read-pool-size" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--read-pool-size needs a value", usage())
+                })?;
+                read_pool_size = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --read-pool-size '{v}'"))?;
+                if read_pool_size == 0 || read_pool_size > 64 {
+                    anyhow::bail!("--read-pool-size must be 1..64");
+                }
+            }
+            "--slow-ms" => {
+                let v = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("{}\n--slow-ms needs a value", usage())
+                })?;
+                slow_ms = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --slow-ms '{v}'"))?;
+            }
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -88,6 +135,10 @@ async fn main() -> anyhow::Result<()> {
         sync_full,
         max_rows,
         temp_store_memory,
+        cache_mb,
+        mmap_mb,
+        read_pool_size,
+        slow_ms,
     });
 
     let mut paths = TinyPaths::resolve()?;
@@ -121,19 +172,25 @@ async fn main() -> anyhow::Result<()> {
     let acceptor = tls::acceptor(tls_config);
 
     let paths = Arc::new(paths);
+    let stats = Arc::new(Stats::default());
     let state = ServerState {
-        writes: WriteRegistry::new(paths.clone(), config.clone()),
-        reads: ReadPool::new(paths.clone(), config.clone()),
+        writes: WriteRegistry::new(paths.clone(), config.clone(), stats.clone()),
+        reads: ReadPool::new(paths.clone(), config.clone(), stats.clone()),
         paths: paths.clone(),
+        stats,
     };
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     println!(
-        "tinydb listening on 0.0.0.0:{port} (root {}, sync={}, max_rows={}, temp_store={})",
+        "tinydb listening on 0.0.0.0:{port} (root {}, sync={}, max_rows={}, temp_store={}, cache={}MB, mmap={}MB, read_pool={}, slow_ms={})",
         paths.root.display(),
         config.synchronous(),
         config.max_rows,
-        config.temp_store()
+        config.temp_store(),
+        config.cache_mb,
+        config.mmap_mb,
+        config.read_pool_size,
+        config.slow_ms
     );
     serve(listener, acceptor, state).await
 }

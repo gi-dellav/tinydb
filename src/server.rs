@@ -5,9 +5,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::db::{ReadPool, WriteRegistry};
+use crate::db::{ReadPool, WriteRegistry, WriteStmt};
 use crate::paths::TinyPaths;
 use crate::proto::{Request, Response};
+use crate::stats::Stats;
 use crate::users::{self, Role, access_for};
 
 #[derive(Clone)]
@@ -15,6 +16,7 @@ pub struct ServerState {
     pub paths: Arc<TinyPaths>,
     pub writes: WriteRegistry,
     pub reads: ReadPool,
+    pub stats: Arc<Stats>,
 }
 
 #[derive(Debug, Default)]
@@ -70,7 +72,12 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
         "login" => op_login(req, session, state).await,
         "read" => op_read(req, session, state).await,
         "write" => op_write(req, session, state).await,
-        other => Response::err(req.id, format!("unknown op '{other}' (want login|read|write)")),
+        "write_batch" => op_write_batch(req, session, state).await,
+        "stats" => op_stats(req, session, state).await,
+        other => Response::err(
+            req.id,
+            format!("unknown op '{other}' (want login|read|write|write_batch|stats)"),
+        ),
     }
 }
 
@@ -142,6 +149,7 @@ async fn op_read(req: Request, session: &Session, state: &ServerState) -> Respon
     let Some(sql) = req.sql else {
         return Response::err(req.id, "read requires sql");
     };
+    let params = req.params.unwrap_or_default();
     let db_path = match state.paths.db_path(&db) {
         Ok(_) => db.clone(),
         Err(e) => return Response::err(req.id, format!("{e:#}")),
@@ -149,7 +157,7 @@ async fn op_read(req: Request, session: &Session, state: &ServerState) -> Respon
     // Blocking sqlite read on a blocking thread; reads never touch the write queue.
     let id = req.id;
     let reads = state.reads.clone();
-    match tokio::task::spawn_blocking(move || reads.read(&db_path, &sql)).await {
+    match tokio::task::spawn_blocking(move || reads.read(&db_path, &sql, &params)).await {
         Ok(Ok(r)) => {
             let mut resp = Response::ok(id);
             let row_count = r.rows.len();
@@ -175,7 +183,8 @@ async fn op_write(req: Request, session: &Session, state: &ServerState) -> Respo
     let Some(sql) = req.sql else {
         return Response::err(req.id, "write requires sql");
     };
-    match state.writes.submit(&db, sql).await {
+    let params = req.params.unwrap_or_default();
+    match state.writes.submit(&db, sql, params).await {
         Ok(w) => {
             let mut resp = Response::ok(req.id);
             resp.rows_affected = Some(w.rows_affected);
@@ -184,4 +193,38 @@ async fn op_write(req: Request, session: &Session, state: &ServerState) -> Respo
         }
         Err(e) => Response::err(req.id, format!("{e:#}")),
     }
+}
+
+async fn op_write_batch(req: Request, session: &Session, state: &ServerState) -> Response {
+    let role = match require_auth(&req, session) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let db = match check_access(&req, role, false) {
+        Ok(db) => db,
+        Err(resp) => return resp,
+    };
+    let Some(sqls) = req.sqls else {
+        return Response::err(req.id, "write_batch requires sqls: array of SQL strings");
+    };
+    let stmts: Vec<WriteStmt> = sqls.into_iter().map(|s| WriteStmt::new(s, vec![])).collect();
+    match state.writes.submit_batch(&db, stmts).await {
+        Ok(b) => {
+            let mut resp = Response::ok(req.id);
+            resp.rows_affected = Some(b.rows_affected);
+            resp.last_insert_rowid = Some(b.last_insert_rowid);
+            resp.statements = Some(b.statements);
+            resp
+        }
+        Err(e) => Response::err(req.id, format!("{e:#}")),
+    }
+}
+
+async fn op_stats(req: Request, session: &Session, state: &ServerState) -> Response {
+    if require_auth(&req, session).is_err() {
+        return Response::err(req.id, "not authenticated: call login first");
+    }
+    let mut resp = Response::ok(req.id);
+    resp.stats = Some(state.stats.snapshot());
+    resp
 }

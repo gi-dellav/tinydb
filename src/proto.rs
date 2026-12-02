@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Client -> server. One JSON object per line.
+///
+/// Backward compatible: `params`/`sqls` are optional; old clients that send
+/// only `{id, op, db, sql}` keep working unchanged.
 #[derive(Debug, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -10,6 +13,15 @@ pub struct Request {
     pub password: Option<String>,
     pub db: Option<String>,
     pub sql: Option<String>,
+    /// Bound to `?1, ?2, ...` placeholders (read/write). Avoids string
+    /// interpolation, enables server-side statement reuse, shrinks JSON.
+    #[serde(default)]
+    pub params: Option<Vec<Value>>,
+    /// Statements for `write_batch` (each single-statement, `;`-free).
+    /// Per-statement params are not supported in v1; use `?` placeholders
+    /// only via the single-statement `params` field.
+    #[serde(default)]
+    pub sqls: Option<Vec<String>>,
 }
 
 /// Server -> client. Always carries the request `id`.
@@ -31,6 +43,12 @@ pub struct Response {
     pub rows_affected: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_insert_rowid: Option<i64>,
+    /// `stats` op payload (counters + averages).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Value>,
+    /// `write_batch` payload: total statements applied in the txn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statements: Option<usize>,
 }
 
 impl Response {
@@ -45,6 +63,8 @@ impl Response {
             row_count: None,
             rows_affected: None,
             last_insert_rowid: None,
+            stats: None,
+            statements: None,
         }
     }
 
@@ -59,6 +79,8 @@ impl Response {
             row_count: None,
             rows_affected: None,
             last_insert_rowid: None,
+            stats: None,
+            statements: None,
         }
     }
 }
