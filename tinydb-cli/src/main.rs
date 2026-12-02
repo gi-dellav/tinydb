@@ -216,6 +216,7 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("using saved credentials for '{name}'");
         }
         eprintln!("logged in as {} ({role})", target.user);
+        eprintln!();
     }
 
     // Remember host, pinned cert, user and password for the next run.
@@ -322,18 +323,14 @@ async fn resolve(cli: &Cli, store: &Store) -> anyhow::Result<Target> {
         .user
         .clone()
         .or_else(|| saved.as_ref().and_then(|p| p.user.clone()))
-        .unwrap_or_else(|| {
-            eprint!("user: ");
-            std::io::stderr().flush().ok();
-            read_line_trimmed()
-        });
+        .unwrap_or_else(|| prompt_line(&format!("\nUsername for {host}:{port}: ")));
     let saved_password = saved.as_ref().and_then(|p| p.password.clone());
     let password_from_store = cli.password.is_none() && saved_password.is_some();
     let password = cli
         .password
         .clone()
         .or(saved_password)
-        .unwrap_or_else(|| prompt_password(&format!("password for {user}@{host}: ")));
+        .unwrap_or_else(|| prompt_password(&format!("Password for {user}@{host}:{port}: ")));
 
     let profile = Profile {
         host: host.clone(),
@@ -576,16 +573,12 @@ async fn add_server(store: &Store, a: &AddServerArgs) -> anyhow::Result<()> {
         .user
         .clone()
         .or_else(|| existing.as_ref().and_then(|p| p.user.clone()))
-        .unwrap_or_else(|| {
-            eprint!("user: ");
-            std::io::stderr().flush().ok();
-            read_line_trimmed()
-        });
+        .unwrap_or_else(|| prompt_line(&format!("\nUsername for {host}:{port}: ")));
     let password = a
         .password
         .clone()
         .or_else(|| existing.as_ref().and_then(|p| p.password.clone()))
-        .unwrap_or_else(|| prompt_password(&format!("password for {user}@{host}: ")));
+        .unwrap_or_else(|| prompt_password(&format!("Password for {user}@{host}:{port}: ")));
 
     let cert_pem = if a.insecure {
         eprintln!("warning: --insecure: no certificate pinned for '{name}'");
@@ -1030,6 +1023,13 @@ fn print_stats(s: &Value) -> anyhow::Result<()> {
         int(&["read_pool", "misses"])
     );
     Ok(())
+}
+
+/// Prompt for a non-secret value on stderr, then read one line from stdin.
+fn prompt_line(prompt: &str) -> String {
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok();
+    read_line_trimmed()
 }
 
 fn read_line_trimmed() -> String {

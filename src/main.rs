@@ -15,12 +15,33 @@ use crate::paths::TinyPaths;
 use crate::server::{ServerState, serve};
 use crate::stats::Stats;
 
+const LOGO: &str = r#"
+   __  _                 ____
+  / /_(_)___  __  ______/ / /_
+ / __/ / __ \/ / / / __  / __ \
+/ /_/ / / / / /_/ / /_/ / /_/ /
+\__/_/_/ /_/\__, /\__,_/_.___/
+           /____/
+"#;
+
+/// `label  value` row inside the startup block.
+fn kv(label: &str, value: &str) {
+    println!("    {label:<15}{value}");
+}
+
+/// Two `label  value` pairs on one row, aligned in two columns.
+fn kv2(l1: &str, v1: &str, l2: &str, v2: &str) {
+    println!("    {l1:<15}{v1:<20}{l2:<15}{v2}");
+}
+
 fn usage() -> &'static str {
     "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    print!("{LOGO}");
+
     let mut port: u16 = 4777;
     let mut cert_override: Option<String> = None;
     let mut key_override: Option<String> = None;
@@ -193,29 +214,27 @@ async fn main() -> anyhow::Result<()> {
     // Init users.db (schema + pragmas).
     users::open_users_db(&paths.users_db, &config)?;
 
-    // Bootstrap admin on empty users table.
+    // Bootstrap admin on empty users table. The generated password is held
+    // back so the whole startup picture is printed in one readable block.
+    // The password is `Some` only when we generated it (never echo a user-given one).
+    let mut created_admin: Option<(String, Option<String>)> = None;
     if users::user_count(&paths.users_db, &config)? == 0 {
         if let Some(spec) = bootstrap {
             let (u, p) = spec
                 .split_once(':')
                 .ok_or_else(|| anyhow::anyhow!("--bootstrap-admin wants USER:PASS"))?;
             users::create_user_direct(&paths.users_db, &config, u, p, users::Role::Admin)?;
-            println!("bootstrapped admin '{u}'");
+            created_admin = Some((u.to_string(), None));
         } else {
             let pw = users::random_password(20);
             users::create_user_direct(&paths.users_db, &config, "admin", &pw, users::Role::Admin)?;
-            println!("created initial admin user 'admin' with password: {pw}");
+            created_admin = Some(("admin".to_string(), Some(pw)));
         }
     }
 
     let tls_config = tls::load_or_generate(&paths, regen_cert)?;
     let acceptor = tls::acceptor(tls_config);
-    println!(
-        "tls cert {} {}\n         ^ clients pin this fingerprint: \
-         `tinydb-cli server add NAME --host HOST:PORT` fetches and pins it",
-        paths.cert_file.display(),
-        tls::cert_fingerprint(&paths)?
-    );
+    let fingerprint = tls::cert_fingerprint(&paths)?;
 
     let paths = Arc::new(paths);
     let stats = Arc::new(Stats::default());
@@ -229,25 +248,42 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    println!(
-        "tinydb listening on 0.0.0.0:{port} (root {}, sync={}, max_rows={}, temp_store={}, cache={}MB, mmap={}MB, read_pool={}, slow_ms={}, max_conns={}, max_line={}B, query_timeout={}ms)",
-        paths.root.display(),
-        config.synchronous(),
-        config.max_rows,
-        config.temp_store(),
-        config.cache_mb,
-        config.mmap_mb,
-        config.read_pool_size,
-        config.slow_ms,
-        config.max_conns,
-        config.max_line_bytes,
-        config.query_timeout_ms
+
+    println!();
+    println!("  ready — listening on 0.0.0.0:{port}");
+    println!();
+    kv("root", &paths.root.display().to_string());
+    kv2("sync", config.synchronous(), "max_rows", &config.max_rows.to_string());
+    kv2("temp_store", config.temp_store(), "cache", &format!("{}MB", config.cache_mb));
+    kv2("mmap", &format!("{}MB", config.mmap_mb), "read_pool", &config.read_pool_size.to_string());
+    kv2("slow_ms", &config.slow_ms.to_string(), "max_conns", &config.max_conns.to_string());
+    kv2(
+        "max_line",
+        &format!("{}B", config.max_line_bytes),
+        "query_timeout",
+        &format!("{}ms", config.query_timeout_ms),
     );
+    println!();
+    kv("tls cert", &paths.cert_file.display().to_string());
+    kv("tls sha256", &fingerprint);
+    kv("", "clients pin this fingerprint on first contact:");
+    kv("", "  tinydb-cli server add NAME --host HOST:PORT");
+    if let Some((user, password)) = &created_admin {
+        println!();
+        kv("admin user", &format!("'{user}' created"));
+        if let Some(password) = password {
+            kv("password", password);
+            kv("", "shown once — only a hash is stored, save it now");
+        }
+    }
+    println!();
+    println!("  Ctrl-C or SIGTERM to stop.");
+    println!();
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         wait_for_signal().await;
-        eprintln!("shutdown requested, draining connections...");
+        eprintln!("\n  shutting down — draining connections...");
         let _ = shutdown_tx.send(true);
     });
 
@@ -256,7 +292,7 @@ async fn main() -> anyhow::Result<()> {
     // Connections are drained: stop the writer threads. Each one finishes its
     // queue, runs `PRAGMA optimize`, and exits before the process returns.
     writes.shutdown();
-    println!("tinydb stopped");
+    println!("  stopped.");
     Ok(())
 }
 
