@@ -6,10 +6,12 @@
 //!   feature because the OS keyring crates do not build everywhere.
 
 pub mod client;
+pub mod error;
 pub mod pinned;
 
 #[cfg(feature = "store")]
 pub mod store;
 
 pub use client::{Client, Stream};
+pub use error::ClientError;
 pub use tinydb_proto_lib as proto;

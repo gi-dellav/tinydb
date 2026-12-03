@@ -365,16 +365,29 @@ async fn op_stats(req: Request, session: &Session, state: &ServerState) -> Respo
     resp
 }
 
+/// Database names `role` is allowed to see at all.
+///
+/// Any authenticated user may list databases, but a `#...` name is invisible
+/// to Standard accounts: the list must never advertise a database the caller
+/// would be denied on open.
+fn visible_databases(names: Vec<String>, role: Role) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| access_for(name, role) != crate::users::Access::Deny)
+        .collect()
+}
+
 async fn op_db_list(req: Request, session: &Session, state: &ServerState) -> Response {
-    if let Err(resp) = require_admin(&req, session) {
-        return resp;
-    }
+    let role = match require_auth(&req, session) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let admin = state.admin.clone();
     let id = req.id;
     match tokio::task::spawn_blocking(move || admin.list()).await {
         Ok(Ok(names)) => {
             let mut resp = Response::ok(id);
-            resp.databases = Some(names);
+            resp.databases = Some(visible_databases(names, role));
             resp
         }
         Ok(Err(e)) => Response::err(id, format!("{e:#}")),
@@ -430,6 +443,25 @@ mod tests {
             username: role.map(|_| "u".to_string()),
             role,
         }
+    }
+
+    #[test]
+    fn db_list_hides_what_the_caller_cannot_open() {
+        let names = vec![
+            "#users".to_string(),
+            "~shared".to_string(),
+            "shop".to_string(),
+        ];
+        // Admin sees everything.
+        assert_eq!(
+            visible_databases(names.clone(), Role::Admin),
+            vec!["#users", "~shared", "shop"]
+        );
+        // Standard users see the read-only and public databases, not `#...`.
+        assert_eq!(
+            visible_databases(names, Role::Standard),
+            vec!["~shared", "shop"]
+        );
     }
 
     #[test]

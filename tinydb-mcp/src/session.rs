@@ -1,0 +1,573 @@
+//! One tinydb connection per identity, opened lazily and reopened when it dies.
+//!
+//! `tinydb_proto_lib` is a strict request/response protocol on one socket, and
+//! `login` costs an Argon2 verification on the server, so a session is kept and
+//! reused rather than opened per tool call.
+//!
+//! Recovery policy: a connection-level failure ([`ClientError::Io`],
+//! [`ClientError::Protocol`]) drops the session so the *next* call reconnects.
+//! The failed operation is never retried — a write whose reply was lost may
+//! already have committed.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tinydb_client_lib::Client as RawClient;
+use tinydb_client_lib::error::ClientError;
+use tinydb_proto_lib::{Request, Response};
+
+use crate::config::Target;
+
+/// The stream [`RawClient::connect`] produces.
+pub type NetClient = RawClient<tinydb_client_lib::Stream>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub user: String,
+    pub password: String,
+}
+
+impl Identity {
+    /// Cache key. Same user with a different password is a different session,
+    /// so a rotated password cannot silently reuse the old connection. The
+    /// password is hashed only so it is not repeated in the key; it is not a
+    /// security boundary (the slot holds it to re-login after a reconnect).
+    fn key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.password.hash(&mut h);
+        format!("{}\u{0}{:016x}", self.user, h.finish())
+    }
+}
+
+/// A live connection plus a label for which identity it belongs to.
+pub enum Session {
+    Tls(NetClient),
+    #[cfg(test)]
+    Fake(RawClient<tokio::io::DuplexStream>),
+}
+
+impl Session {
+    async fn send(&mut self, req: Request) -> Result<Response, ClientError> {
+        match self {
+            Session::Tls(c) => c.send(req).await,
+            #[cfg(test)]
+            Session::Fake(c) => c.send(req).await,
+        }
+    }
+
+    async fn login(&mut self, identity: &Identity) -> Result<String, ClientError> {
+        match self {
+            Session::Tls(c) => c.login(&identity.user, &identity.password).await,
+            #[cfg(test)]
+            Session::Fake(c) => c.login(&identity.user, &identity.password).await,
+        }
+    }
+
+    pub async fn close(&mut self) {
+        match self {
+            Session::Tls(c) => {
+                let _ = c.close().await;
+            }
+            #[cfg(test)]
+            Session::Fake(c) => {
+                let _ = c.close().await;
+            }
+        }
+    }
+}
+
+/// How a [`Backend`] obtains a connection.
+pub enum Connector {
+    Tls,
+    #[cfg(test)]
+    Fake(Mutex<std::collections::VecDeque<RawClient<tokio::io::DuplexStream>>>),
+}
+
+struct Slot {
+    session: tokio::sync::Mutex<Option<Session>>,
+    role: Mutex<Option<String>>,
+}
+
+pub struct Backend {
+    target: Target,
+    cache: Mutex<HashMap<String, std::sync::Arc<Slot>>>,
+    connector: Connector,
+    connects: AtomicU64,
+}
+
+impl Backend {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            cache: Mutex::new(HashMap::new()),
+            connector: Connector::Tls,
+            connects: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_fake(target: Target, clients: Vec<RawClient<tokio::io::DuplexStream>>) -> Self {
+        Self {
+            target,
+            cache: Mutex::new(HashMap::new()),
+            connector: Connector::Fake(Mutex::new(clients.into())),
+            connects: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of connections opened so far (tests assert reuse with it).
+    pub fn connect_count(&self) -> u64 {
+        self.connects.load(Ordering::Relaxed)
+    }
+
+    /// Role reported by the last successful login for this identity.
+    pub fn role(&self, identity: &Identity) -> Option<String> {
+        let slot = {
+            let cache = self.cache.lock().unwrap();
+            cache.get(&identity.key()).cloned()
+        }?;
+        slot.role.lock().unwrap().clone()
+    }
+
+    /// Run exactly one request as `identity`, connecting or reconnecting first
+    /// if needed.
+    pub async fn run(
+        &self,
+        identity: &Identity,
+        req: Request,
+        timeout: Duration,
+    ) -> Result<Response, ClientError> {
+        let slot = self.slot(identity);
+        let mut guard = slot.session.lock().await;
+        if guard.is_none() {
+            let mut session = self.open(identity, timeout).await?;
+            let role = session.login(identity).await?;
+            *slot.role.lock().unwrap() = Some(role);
+            *guard = Some(session);
+        }
+        let Some(session) = guard.as_mut() else {
+            return Err(ClientError::Protocol("session vanished mid-request".into()));
+        };
+        match tokio::time::timeout(timeout, session.send(req)).await {
+            Ok(Ok(resp)) => Ok(resp),
+            // The server answered: the connection is fine, report and keep it.
+            Ok(Err(e)) => {
+                if !e.is_session_alive() {
+                    *guard = None;
+                    self.forget_role(&slot);
+                }
+                Err(e)
+            }
+            // Timed out: the reply may still arrive, so the stream is unusable.
+            Err(_) => {
+                *guard = None;
+                self.forget_role(&slot);
+                Err(ClientError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("tinydb did not answer within {}ms", timeout.as_millis()),
+                )))
+            }
+        }
+    }
+
+    /// Close every live session. Best effort: used on shutdown.
+    pub async fn close(&self) {
+        let slots: Vec<std::sync::Arc<Slot>> = {
+            let cache = self.cache.lock().unwrap();
+            cache.values().cloned().collect()
+        };
+        for slot in slots {
+            let mut guard = slot.session.lock().await;
+            if let Some(mut session) = guard.take() {
+                session.close().await;
+            }
+        }
+    }
+
+    fn forget_role(&self, slot: &Slot) {
+        *slot.role.lock().unwrap() = None;
+    }
+
+    /// Get or create the slot for `identity`, evicting the whole cache when it
+    /// grows past the cap (a few dozen sessions is already unusual).
+    fn slot(&self, identity: &Identity) -> std::sync::Arc<Slot> {
+        let key = identity.key();
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(slot) = cache.get(&key) {
+            return slot.clone();
+        }
+        if cache.len() >= self.target.max_sessions {
+            cache.clear();
+        }
+        let slot = std::sync::Arc::new(Slot {
+            session: tokio::sync::Mutex::new(None),
+            role: Mutex::new(None),
+        });
+        cache.insert(key, slot.clone());
+        slot
+    }
+
+    async fn open(&self, _identity: &Identity, timeout: Duration) -> Result<Session, ClientError> {
+        self.connects.fetch_add(1, Ordering::Relaxed);
+        match &self.connector {
+            Connector::Tls => {
+                let connect = RawClient::connect(
+                    &self.target.host,
+                    self.target.port,
+                    (*self.target.tls).clone(),
+                );
+                let client = tokio::time::timeout(timeout, connect)
+                    .await
+                    .map_err(|_| timed_out("connect", timeout))?
+                    .map_err(|e| ClientError::Io(std::io::Error::other(format!("{e:#}"))))?;
+                Ok(Session::Tls(client))
+            }
+            #[cfg(test)]
+            Connector::Fake(clients) => {
+                let client = clients
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| ClientError::Protocol("no fake connection left".into()))?;
+                Ok(Session::Fake(client))
+            }
+        }
+    }
+}
+
+fn timed_out(what: &str, timeout: Duration) -> ClientError {
+    ClientError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("{what} timed out after {}ms", timeout.as_millis()),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+    use tinydb_proto_lib::{OP_LOGIN, OP_STATS, OP_WRITE, decode_request, encode_response};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn identity() -> Identity {
+        Identity {
+            user: "alice".into(),
+            password: "pw".into(),
+        }
+    }
+
+    fn target() -> Target {
+        Target {
+            host: "127.0.0.1".into(),
+            port: 4777,
+            tls: Arc::new(tinydb_client_lib::pinned::insecure_config()),
+            credentials: None,
+            max_sessions: 4,
+        }
+    }
+
+    /// A scripted in-memory tinydb server: it answers `login` with `role`, then
+    /// each entry of `replies` in order, recording every request it saw.
+    fn script(
+        role: &str,
+        replies: Vec<Response>,
+    ) -> (
+        RawClient<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<Vec<Request>>,
+    ) {
+        script_until_hangup(role, replies, false)
+    }
+
+    /// Like [`script`], but hangs up after the last scripted reply when
+    /// `hangup` is set, which is how a peer drop looks to the client.
+    fn script_until_hangup(
+        role: &str,
+        replies: Vec<Response>,
+        hangup: bool,
+    ) -> (
+        RawClient<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<Vec<Request>>,
+    ) {
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        let (mut rd, mut wr) = tokio::io::split(server_side);
+        let role = role.to_string();
+        let seen = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut rd);
+            let mut out = Vec::new();
+            let mut pending = replies.into_iter();
+            let mut logged_in = false;
+            loop {
+                // Stop once every scripted reply is spent, so awaiting this
+                // task terminates instead of blocking on a client that is
+                // still (correctly) holding the connection open.
+                if logged_in && pending.len() == 0 {
+                    break;
+                }
+                let mut line = String::new();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let req = decode_request(line.trim_end()).unwrap();
+                let mut reply = if req.op == OP_LOGIN {
+                    logged_in = true;
+                    let mut ok = Response::ok(req.id);
+                    ok.role = Some(role.clone());
+                    ok
+                } else {
+                    match pending.next() {
+                        Some(r) => r,
+                        None => break,
+                    }
+                };
+                reply.id = req.id;
+                out.push(req);
+                if wr
+                    .write_all(encode_response(&reply).unwrap().as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if hangup && pending.len() == 0 {
+                    break;
+                }
+            }
+            out
+        });
+        (RawClient::new(client_side), seen)
+    }
+
+    fn stats_req() -> Request {
+        Request::new(OP_STATS)
+    }
+
+    #[tokio::test]
+    async fn logs_in_once_and_reuses_the_session() {
+        let (client, seen) = script("Admin", vec![Response::ok(0), Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![client]);
+        let id = identity();
+
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(backend.connect_count(), 1, "one connection for both calls");
+        assert_eq!(backend.role(&id).as_deref(), Some("Admin"));
+        let seen = seen.await.unwrap();
+        assert_eq!(seen.iter().filter(|r| r.op == OP_LOGIN).count(), 1);
+        assert_eq!(seen.iter().filter(|r| r.op == OP_STATS).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn distinct_users_get_distinct_sessions() {
+        let (a, a_seen) = script("Standard", vec![Response::ok(0)]);
+        let (b, b_seen) = script("Admin", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![a, b]);
+        let alice = identity();
+        let bob = Identity {
+            user: "bob".into(),
+            password: "pw".into(),
+        };
+
+        backend
+            .run(&alice, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        backend
+            .run(&bob, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(backend.connect_count(), 2);
+        assert_eq!(backend.role(&alice).as_deref(), Some("Standard"));
+        assert_eq!(backend.role(&bob).as_deref(), Some("Admin"));
+        assert_eq!(a_seen.await.unwrap()[0].username.as_deref(), Some("alice"));
+        assert_eq!(b_seen.await.unwrap()[0].username.as_deref(), Some("bob"));
+    }
+
+    #[tokio::test]
+    async fn same_user_with_a_new_password_is_a_new_session() {
+        let (a, _) = script("Standard", vec![Response::ok(0)]);
+        let (b, _) = script("Standard", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![a, b]);
+
+        backend
+            .run(&identity(), stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        backend
+            .run(
+                &Identity {
+                    user: "alice".into(),
+                    password: "rotated".into(),
+                },
+                stats_req(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.connect_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_error_keeps_the_session() {
+        let (client, seen) = script(
+            "Admin",
+            vec![Response::err(0, "no such table: t"), Response::ok(0)],
+        );
+        let backend = Backend::with_fake(target(), vec![client]);
+        let id = identity();
+
+        let err = backend
+            .run(&id, Request::new(OP_WRITE), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.is_session_alive(), "{err}");
+        assert_eq!(err.to_string(), "no such table: t");
+
+        // The next call reuses the same connection: no second login.
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.connect_count(), 1);
+        let seen = seen.await.unwrap();
+        assert_eq!(seen.iter().filter(|r| r.op == OP_LOGIN).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_login_is_reported_and_not_retried() {
+        let (client_side, server_side) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_side);
+            let mut line = String::new();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let req = decode_request(line.trim_end()).unwrap();
+            let mut reply = Response::err(req.id, "invalid credentials");
+            reply.id = req.id;
+            let _ = lines
+                .into_inner()
+                .write_all(encode_response(&reply).unwrap().as_bytes())
+                .await;
+        });
+        let backend = Backend::with_fake(target(), vec![RawClient::new(client_side)]);
+
+        let err = backend
+            .run(&identity(), stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.is_credentials_error(), "{err}");
+        assert!(backend.role(&identity()).is_none());
+        // The dead slot does not poison the next attempt with a stale role.
+        assert_eq!(backend.connect_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dead_connection_is_reopened_by_the_next_call() {
+        // Peers that answer one request and then hang up.
+        let (first, first_seen) = script_until_hangup("Admin", vec![Response::ok(0)], true);
+        let (second, second_seen) = script("Admin", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![first, second]);
+        let id = identity();
+
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        first_seen.await.unwrap();
+
+        let err = backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(!err.is_session_alive(), "{err}");
+
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.connect_count(), 2, "second connection was opened");
+        let second_seen = second_seen.await.unwrap();
+        assert_eq!(second_seen[0].op, OP_LOGIN);
+        assert_eq!(backend.role(&id).as_deref(), Some("Admin"));
+    }
+
+    #[tokio::test]
+    async fn a_hung_server_times_out_and_drops_the_session() {
+        let (client_side, server_side) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_side);
+            let mut line = String::new();
+            // Answer login, then never answer again.
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let req = decode_request(line.trim_end()).unwrap();
+            let mut ok = Response::ok(req.id);
+            ok.role = Some("Admin".into());
+            let mut wr = lines.into_inner();
+            wr.write_all(encode_response(&ok).unwrap().as_bytes())
+                .await
+                .unwrap();
+            let _ = wr.write_all(&[]).await;
+            std::future::pending::<()>().await;
+        });
+        let backend = Backend::with_fake(target(), vec![RawClient::new(client_side)]);
+
+        let err = backend
+            .run(&identity(), stats_req(), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
+        assert!(!err.is_session_alive());
+    }
+
+    #[tokio::test]
+    async fn query_params_are_forwarded_bound() {
+        let mut ok = Response::ok(0);
+        ok.columns = Some(vec!["n".into()]);
+        ok.rows = Some(vec![vec![json!(1)]]);
+        let (client, seen) = script("Admin", vec![ok]);
+        let backend = Backend::with_fake(target(), vec![client]);
+
+        let mut req = Request::new(tinydb_proto_lib::OP_READ);
+        req.db = Some("shop".into());
+        req.sql = Some("SELECT ?1".into());
+        req.params = Some(vec![json!("x' OR 1=1 --")]);
+        let resp = backend
+            .run(&identity(), req, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(resp.rows.unwrap()[0][0], json!(1));
+
+        let seen = seen.await.unwrap();
+        let read = seen
+            .iter()
+            .find(|r| r.op == tinydb_proto_lib::OP_READ)
+            .unwrap();
+        assert_eq!(read.params.as_ref().unwrap()[0], json!("x' OR 1=1 --"));
+    }
+
+    #[test]
+    fn session_cache_is_capped() {
+        let backend = Backend::with_fake(target(), vec![]);
+        for i in 0..10 {
+            backend.slot(&Identity {
+                user: format!("u{i}"),
+                password: "pw".into(),
+            });
+        }
+        assert!(backend.cache.lock().unwrap().len() <= 4);
+    }
+}

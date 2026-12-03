@@ -1,0 +1,29 @@
+[package]
+name = "tinydb-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Model Context Protocol server for tinydb"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4", features = ["derive", "env"] }
+rmcp = { version = "3.12.1", features = ["server", "transport-io", "schemars"] }
+rustls = "0.23.45"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tinydb-client-lib = { path = "../tinydb-client-lib" }
+tinydb-proto-lib = { path = "../tinydb-proto-lib" }
+tokio = { version = "1.53.2", features = ["full"] }
+
+# `http` adds the streamable-HTTP transport: the only way one MCP server
+# process can serve several users (see README "Several users").
+axum = { version = "0.8", optional = true }
+http = { version = "1", optional = true }
+
+[features]
+default = []
+http = ["dep:axum", "dep:http", "rmcp/transport-streamable-http-server"]
+
+[dev-dependencies]
+# The in-process MCP client used by the tool tests.
+rmcp = { version = "3.12.1", features = ["client", "transport-async-rw"] }

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "tinydb-cli", "tinydb-client-lib", "tinydb-proto-lib"]
+members = [".", "tinydb-cli", "tinydb-client-lib", "tinydb-mcp", "tinydb-proto-lib"]
 resolver = "2"
 
 [package]

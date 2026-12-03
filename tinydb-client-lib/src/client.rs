@@ -4,6 +4,7 @@
 //! [`Client::new`] accepts any `AsyncRead + AsyncWrite` (unix socket, in-memory
 //! pipe in tests, a different TLS stack in another client).
 
+use crate::error::ClientError;
 use anyhow::Context;
 use serde_json::Value;
 use tinydb_proto_lib::{
@@ -34,14 +35,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
     }
 
-    pub async fn login(&mut self, user: &str, password: &str) -> anyhow::Result<String> {
+    pub async fn login(&mut self, user: &str, password: &str) -> Result<String, ClientError> {
         let mut req = Request::new(OP_LOGIN);
         req.username = Some(user.to_string());
         req.password = Some(password.to_string());
-        self.send(req)
-            .await?
-            .role
-            .ok_or_else(|| anyhow::anyhow!("login response missing role"))
+        let resp = self.send(req).await?;
+        resp.role.ok_or_else(|| ClientError::Auth {
+            message: "login response missing role".to_string(),
+        })
     }
 
     /// `read`/`write` with bound `?` params (never string interpolation).
@@ -51,7 +52,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         db: &str,
         sql: &str,
         params: &[Value],
-    ) -> anyhow::Result<Response> {
+    ) -> Result<Response, ClientError> {
         let mut req = Request::new(op);
         req.db = Some(db.to_string());
         req.sql = Some(sql.to_string());
@@ -67,7 +68,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         db: &str,
         sqls: &[String],
         params: &[Value],
-    ) -> anyhow::Result<Response> {
+    ) -> Result<Response, ClientError> {
         let mut req = Request::new(OP_WRITE_BATCH);
         req.db = Some(db.to_string());
         req.sqls = Some(sqls.to_vec());
@@ -77,21 +78,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         self.send(req).await
     }
 
-    pub async fn stats(&mut self) -> anyhow::Result<Response> {
+    pub async fn stats(&mut self) -> Result<Response, ClientError> {
         self.send(Request::new(OP_STATS)).await
     }
 
-    pub async fn db_list(&mut self) -> anyhow::Result<Response> {
+    pub async fn db_list(&mut self) -> Result<Response, ClientError> {
         self.send(Request::new(OP_DB_LIST)).await
     }
 
-    pub async fn db_create(&mut self, db: &str) -> anyhow::Result<Response> {
+    pub async fn db_create(&mut self, db: &str) -> Result<Response, ClientError> {
         let mut req = Request::new(OP_DB_CREATE);
         req.db = Some(db.to_string());
         self.send(req).await
     }
 
-    pub async fn db_drop(&mut self, db: &str) -> anyhow::Result<Response> {
+    pub async fn db_drop(&mut self, db: &str) -> Result<Response, ClientError> {
         let mut req = Request::new(OP_DB_DROP);
         req.db = Some(db.to_string());
         self.send(req).await
@@ -99,31 +100,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Send one request, assigning the correlation id here so callers never
     /// hand-manage it. Fails if the server reports an error.
-    pub async fn send(&mut self, mut req: Request) -> anyhow::Result<Response> {
+    pub async fn send(&mut self, mut req: Request) -> Result<Response, ClientError> {
         let id = self.alloc_id();
+        let is_login = req.op == OP_LOGIN;
         req.id = id;
+        let frame = encode_request(&req)
+            .map_err(|e| ClientError::Protocol(format!("encoding request: {e}")))?;
         self.writer
-            .write_all(encode_request(&req)?.as_bytes())
-            .await?;
+            .write_all(frame.as_bytes())
+            .await
+            .map_err(ClientError::Io)?;
         let line = self
             .reader
             .next_line()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("server closed connection"))?;
-        let resp = decode_response(&line).context("invalid server response")?;
+            .await
+            .map_err(ClientError::Io)?
+            .ok_or_else(|| ClientError::Protocol("server closed connection".to_string()))?;
+        let resp = decode_response(&line)
+            .map_err(|e| ClientError::Protocol(format!("invalid server response: {e}")))?;
         if resp.id != id {
-            anyhow::bail!("response id mismatch (want {id}, got {})", resp.id);
+            return Err(ClientError::Protocol(format!(
+                "response id mismatch (want {id}, got {})",
+                resp.id
+            )));
         }
         if !resp.ok {
-            anyhow::bail!("{}", resp.error.as_deref().unwrap_or("unknown error"));
+            let message = resp.error.unwrap_or_else(|| "unknown error".to_string());
+            // A rejected login is a credentials problem, not a connection one.
+            return Err(if is_login {
+                ClientError::Auth { message }
+            } else {
+                ClientError::Server { message }
+            });
         }
         Ok(resp)
     }
 
     /// Send TLS `close_notify` and close the socket, so the server records a
     /// clean shutdown rather than an unexpected EOF.
-    pub async fn close(&mut self) -> anyhow::Result<()> {
-        self.writer.shutdown().await?;
+    pub async fn close(&mut self) -> Result<(), ClientError> {
+        self.writer.shutdown().await.map_err(ClientError::Io)?;
         Ok(())
     }
 

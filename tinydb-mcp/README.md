@@ -1,0 +1,103 @@
+# tinydb-mcp
+
+A [Model Context Protocol](https://modelcontextprotocol.io) server for
+[tinydb](../README.md), built on [`rmcp`](https://crates.io/crates/rmcp).
+
+It speaks the normal tinydb wire protocol (TLS + pinned certificate) and exposes
+the database as MCP tools, so an assistant can inspect schemas and run SQL.
+
+## Tools
+
+| Tool | Gate | What it does |
+|---|---|---|
+| `server_status` | — | target, account role, active gates, limits, connection health |
+| `list_databases` | — | databases your account can open (`#...` hidden for non-admins) |
+| `list_tables` | — | tables and views in one database |
+| `describe_table` | — | columns, indexes and foreign keys |
+| `read_query` | — | `SELECT`/`WITH`/`EXPLAIN` with bound `params` |
+| `write_query` | `--read-only` | one write statement in its own transaction |
+| `write_batch` | `--read-only` | several statements, atomic |
+| `create_database` | `--allow-admin` | create an empty database |
+| `drop_database` | `--allow-admin` | delete a database (also needs `confirm: true`) |
+
+Every result carries a text table *and* `structuredContent`, so both chat clients
+and structured agents can consume it.
+
+## One user: stdio
+
+This is what Claude Desktop, Cursor and `mcp-inspector` launch.
+
+```json
+{
+  "mcpServers": {
+    "tinydb": {
+      "command": "/usr/local/bin/tinydb-mcp",
+      "env": { "TINYDB_USER": "alice", "TINYDB_PASS": "…" },
+      "args": ["--server", "prod"]
+    }
+  }
+}
+```
+
+Resolve the target in the same order as `tinydb-cli`:
+
+1. `--server NAME` — a server saved with `tinydb-cli server add NAME --host HOST:PORT`.
+   The certificate pin and password live in the OS keyring (or a `0600`
+   `~/.tinydb/client.toml`). **This server never writes the store**, so
+   `tinydb-cli` stays its only writer.
+2. `TINYDB_USER` / `TINYDB_PASS`, or `--user` / `--password` (both visible to
+   `ps`) / `--password-file PATH`.
+3. Certificate: saved pin → `--trust-cert PATH` → `--fetch-cert`
+   [`--fingerprint sha256:…`] → `$TINYDB_ROOT/certs/cert.pem` → `--insecure`.
+
+Nothing is ever prompted for: stdin is the protocol and there is no TTY.
+
+## Several users: `--http`
+
+A stdio server *is* one client, so per-user authentication needs the streamable
+HTTP transport. One process then serves every user: each request carries
+
+```
+Authorization: Bearer USER:PASSWORD
+```
+
+and gets its own tinydb session, role and limits. Sessions are cached per
+`(user, password)` and reopened after a connection failure; the failed operation
+is never retried (a write whose reply was lost may have committed).
+
+```sh
+cargo build -p tinydb-mcp --features http
+tinydb-mcp --http 127.0.0.1:8765 --host 127.0.0.1:4777 --trust-cert ~/.tinydb/certs/cert.pem
+```
+
+`POST http://127.0.0.1:8765/mcp`. The transport is stateless (no
+`Mcp-Session-Id`), so it sits behind any load balancer or reverse proxy.
+
+The `http` feature pulls in `axum` + `http`; the default build has no HTTP
+dependencies. Put TLS in front of it (the header carries the password): bind to
+loopback, or terminate TLS in a proxy.
+
+## Safety
+
+`--read-only` and `--allow-admin` are guardrails. The security boundary is the
+**tinydb account's role**:
+
+- `#...` databases are Admin-only.
+- `~...` databases are read-only for Standard accounts.
+- everything else is read/write for everyone.
+
+So for real isolation give the MCP server a dedicated Standard account. Then
+`--read-only` protects even an admin account, and `--allow-admin` with a
+Standard account still fails — the server's `forbidden` message is passed through
+verbatim, so the assistant learns why instead of retrying.
+
+Limits: `--max-rows` (default 200) caps rows per query and `--max-batch`
+(default 100) caps statements per batch; `--timeout-read-ms` /
+`--timeout-write-ms` bound each request.
+
+## Notes
+
+- stdout belongs to the protocol: all diagnostics go to stderr.
+- Credentials are never logged, never echoed in errors, and never appear in
+  `server_status`.
+- `drop_database` needs both `--allow-admin` and `confirm: true`.

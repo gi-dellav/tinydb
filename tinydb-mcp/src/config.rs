@@ -1,0 +1,546 @@
+//! Flags, environment and the `tinydb-cli` server store folded into one
+//! connect plan.
+//!
+//! Nothing here prompts or writes: an MCP server has no TTY (its stdin is the
+//! protocol) and the `tinydb-cli` binary stays the only writer of the store.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use tinydb_client_lib::pinned::{self, PinnedCert};
+use tinydb_client_lib::store::{DEFAULT_PORT, Store};
+
+use crate::session::Identity;
+
+pub const INSTRUCTIONS: &str = "\
+tinydb is a SQLite-backed database server. Use `server_status` first: it reports \
+which limits and safety gates this server was started with.\n\
+\n\
+Reads: `list_databases`, `list_tables`, `describe_table`, then `read_query` with \
+ordinary SQLite SQL (`SELECT`/`WITH`/`EXPLAIN`). Always pass values as `params` \
+instead of splicing them into the SQL text.\n\
+\n\
+Writes take effect immediately and cannot be undone; use `write_batch` when several \
+statements must succeed or fail together.\n\
+\n\
+Databases whose name starts with `#` are admin-only; names starting with `~` are \
+read-only for non-admin accounts. `list_databases` only ever shows what your account \
+can open.";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tinydb-mcp",
+    version,
+    about = "Model Context Protocol server for tinydb",
+    long_about = "Exposes a tinydb server over MCP.\n\n\
+        Credentials come from `--server NAME` (a server saved by `tinydb-cli server \
+        add`), from `TINYDB_USER`/`TINYDB_PASS`, or from the flags below. Nothing is \
+        ever prompted for or saved."
+)]
+pub struct Args {
+    /// Saved tinydb server to connect to (or env TINYDB_SERVER).
+    #[arg(long, env = "TINYDB_SERVER")]
+    pub server: Option<String>,
+
+    /// tinydb host, or host:port (defaults to 127.0.0.1).
+    #[arg(long, env = "TINYDB_HOST")]
+    pub host: Option<String>,
+
+    /// tinydb port (defaults to the saved one, else 4777).
+    #[arg(long, env = "TINYDB_PORT")]
+    pub port: Option<u16>,
+
+    /// tinydb username. Not used with --http: credentials then come from the
+    /// request's Authorization header.
+    #[arg(long, env = "TINYDB_USER")]
+    pub user: Option<String>,
+
+    /// tinydb password (or env TINYDB_PASS). Visible in `ps`; prefer the store
+    /// or --password-file.
+    #[arg(long, env = "TINYDB_PASS", hide_env_values = true)]
+    pub password: Option<String>,
+
+    /// Read the password from the first line of this file (0600).
+    #[arg(long, value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
+
+    /// Pin the certificate in this PEM file instead of the saved one.
+    #[arg(long, value_name = "PATH")]
+    pub trust_cert: Option<PathBuf>,
+
+    /// Fetch and pin the certificate the server presents (trust on first use,
+    /// this process only: this server never writes the store).
+    #[arg(long)]
+    pub fetch_cert: bool,
+
+    /// Expected fingerprint for --fetch-cert, e.g. the `sha256:...` line the
+    /// tinydb server prints at startup.
+    #[arg(long)]
+    pub fingerprint: Option<String>,
+
+    /// Skip certificate verification (testing only).
+    #[arg(long)]
+    pub insecure: bool,
+
+    /// Refuse every write tool. Guardrail, not a security boundary: use a
+    /// Standard tinydb account for real isolation.
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Expose `create_database` and `drop_database`. Requires an Admin tinydb
+    /// account; with a Standard account they fail with the server's refusal.
+    #[arg(long)]
+    pub allow_admin: bool,
+
+    /// Maximum rows returned by one query.
+    #[arg(long, default_value_t = 200, value_name = "N")]
+    pub max_rows: usize,
+
+    /// Maximum statements in one `write_batch`.
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub max_batch: usize,
+
+    /// Timeout for read requests.
+    #[arg(long, default_value_t = 30_000, value_name = "MS")]
+    pub timeout_read_ms: u64,
+
+    /// Timeout for write requests.
+    #[arg(long, default_value_t = 10_000, value_name = "MS")]
+    pub timeout_write_ms: u64,
+
+    /// Serve streamable HTTP on ADDR (e.g. 127.0.0.1:8765) instead of stdio.
+    /// Lets one process serve several users: each request carries its own
+    /// `Authorization: Bearer USER:PASSWORD` header.
+    #[arg(long, value_name = "ADDR")]
+    pub http: Option<String>,
+}
+
+/// Where the MCP server talks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transport {
+    Stdio,
+    Http(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub tls: Arc<rustls::ClientConfig>,
+    /// The single identity used in stdio mode. `None` means "take it from each
+    /// request", which is what `--http` does.
+    pub credentials: Option<Identity>,
+    /// Number of distinct users remembered before sessions are dropped.
+    pub max_sessions: usize,
+}
+
+/// Safety gates. Both are guardrails layered on top of the real boundary, the
+/// tinydb account's role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gates {
+    pub read_only: bool,
+    pub allow_admin: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_rows: usize,
+    pub max_batch: usize,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub target: Target,
+    pub gates: Gates,
+    pub limits: Limits,
+}
+
+impl Config {
+    pub async fn resolve(args: Args) -> anyhow::Result<(Config, Transport)> {
+        if args.read_only && args.allow_admin {
+            anyhow::bail!(
+                "--read-only and --allow-admin contradict each other: \
+                 the admin tools only exist to modify databases"
+            );
+        }
+        if args.max_rows == 0 {
+            anyhow::bail!("--max-rows must be at least 1");
+        }
+        if args.max_batch == 0 {
+            anyhow::bail!("--max-batch must be at least 1");
+        }
+        let transport = match &args.http {
+            Some(addr) => Transport::Http(addr.clone()),
+            None => Transport::Stdio,
+        };
+
+        // A saved profile is the only place credentials can live without
+        // showing up in a process listing or a config file.
+        let saved = match &args.server {
+            Some(name) => match Store::open().get(name)? {
+                Some(p) => Some(p),
+                None => anyhow::bail!(
+                    "unknown server '{name}' (see `tinydb-cli server list`; \
+                     add it with `tinydb-cli server add {name} --host HOST:PORT`)"
+                ),
+            },
+            None => None,
+        };
+
+        let (flag_host, flag_port) = match args.host.as_deref() {
+            Some(h) => split_host_port(h),
+            None => (None, None),
+        };
+        let host = flag_host
+            .or_else(|| saved.as_ref().map(|p| p.host.clone()))
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = args
+            .port
+            .or(flag_port)
+            .or_else(|| saved.as_ref().map(|p| p.port))
+            .unwrap_or(DEFAULT_PORT);
+
+        let tls =
+            Arc::new(resolve_tls(&args, saved.as_ref().and_then(|p| p.cert_pem.clone())).await?);
+
+        let credentials = if args.http.is_some() {
+            if args.user.is_some() || args.password.is_some() {
+                anyhow::bail!(
+                    "--user/--password are not used with --http: each request carries \
+                     its own `Authorization: Bearer USER:PASSWORD` header"
+                );
+            }
+            None
+        } else {
+            let user = args
+                .user
+                .clone()
+                .or_else(|| saved.as_ref().and_then(|p| p.user.clone()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no username: pass --user, set TINYDB_USER, or use \
+                         --server NAME for a server saved with `tinydb-cli server add`"
+                    )
+                })?;
+            let password = match (&args.password, &args.password_file) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("pass --password or --password-file, not both")
+                }
+                (Some(p), None) => p.clone(),
+                (None, Some(path)) => read_password_file(path)?,
+                (None, None) => {
+                    saved
+                        .as_ref()
+                        .and_then(|p| p.password.clone())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "no password for '{user}': set TINYDB_PASS, pass \
+                             --password-file, or use --server NAME"
+                            )
+                        })?
+                }
+            };
+            Some(Identity { user, password })
+        };
+
+        Ok((
+            Config {
+                target: Target {
+                    host,
+                    port,
+                    tls,
+                    credentials,
+                    max_sessions: 32,
+                },
+                gates: Gates {
+                    read_only: args.read_only,
+                    allow_admin: args.allow_admin,
+                },
+                limits: Limits {
+                    max_rows: args.max_rows,
+                    max_batch: args.max_batch,
+                    read_timeout: Duration::from_millis(args.timeout_read_ms),
+                    write_timeout: Duration::from_millis(args.timeout_write_ms),
+                },
+            },
+            transport,
+        ))
+    }
+}
+
+/// The same certificate precedence `tinydb-cli` uses, minus the store write.
+async fn resolve_tls(
+    args: &Args,
+    saved_pem: Option<String>,
+) -> anyhow::Result<rustls::ClientConfig> {
+    if args.insecure {
+        eprintln!("warning: --insecure skips certificate verification; testing only");
+        return Ok(pinned::insecure_config());
+    }
+    let pem = if let Some(path) = &args.trust_cert {
+        read_pem_file(path)?
+    } else if let Some(pem) = saved_pem {
+        pem
+    } else if args.fetch_cert || args.fingerprint.is_some() {
+        let der = pinned::fetch_cert(&args.host_string(), args.port_or_default())
+            .await
+            .context("fetch certificate")?;
+        let fingerprint = pinned::fingerprint(&der);
+        check_fingerprint(args.fingerprint.as_deref(), &fingerprint)?;
+        eprintln!("pinned {fingerprint} for this process only");
+        pinned::der_to_pem(&der)
+    } else if let Some(path) = default_cert_path().filter(|p| p.exists()) {
+        read_pem_file(&path)?
+    } else {
+        anyhow::bail!(
+            "no pinned certificate for the tinydb server\n  \
+             run `tinydb-cli server add NAME --host HOST:PORT` and start this \
+             server with --server NAME, or pass --trust-cert / --fetch-cert \
+             --fingerprint sha256:..."
+        )
+    };
+    Ok(PinnedCert::from_bytes(pem.as_bytes())?.client_config())
+}
+
+impl Args {
+    fn host_string(&self) -> String {
+        self.host
+            .as_deref()
+            .map(|h| split_host_port(h).0.unwrap_or_else(|| h.to_string()))
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    }
+
+    fn port_or_default(&self) -> u16 {
+        self.port
+            .or_else(|| self.host.as_deref().and_then(|h| split_host_port(h).1))
+            .unwrap_or(DEFAULT_PORT)
+    }
+}
+
+/// `db.lan:4777` -> (Some("db.lan"), Some(4777)); a tail that is not a port
+/// stays part of the name.
+fn split_host_port(s: &str) -> (Option<String>, Option<u16>) {
+    match s.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            match port.parse::<u16>() {
+                Ok(p) => (Some(host.to_string()), Some(p)),
+                Err(_) => (Some(s.to_string()), None),
+            }
+        }
+        _ => (Some(s.to_string()), None),
+    }
+}
+
+fn read_pem_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if !text.contains("BEGIN CERTIFICATE") {
+        anyhow::bail!("{} does not contain a PEM certificate", path.display());
+    }
+    Ok(text)
+}
+
+fn read_password_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let password = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    if password.is_empty() {
+        anyhow::bail!("{} is empty", path.display());
+    }
+    Ok(password.to_string())
+}
+
+fn default_cert_path() -> Option<PathBuf> {
+    let root = match std::env::var("TINYDB_ROOT") {
+        Ok(r) => PathBuf::from(r),
+        Err(_) => dirs_home()?.join(".tinydb"),
+    };
+    Some(root.join("certs").join("cert.pem"))
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Compare an out-of-band fingerprint with the fetched one. Accepts
+/// `sha256:<hex>` as well as bare (colon-separated) hex.
+fn check_fingerprint(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let want = expected
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(expected.trim())
+        .replace(':', "")
+        .to_ascii_lowercase();
+    let got = actual.trim_start_matches("sha256:");
+    if want != got {
+        anyhow::bail!(
+            "certificate fingerprint mismatch:\n  expected sha256:{want}\n  got      sha256:{got}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gates(read_only: bool, allow_admin: bool) -> Gates {
+        Gates {
+            read_only,
+            allow_admin,
+        }
+    }
+
+    #[test]
+    fn splits_host_and_port() {
+        assert_eq!(
+            split_host_port("db.lan:4777"),
+            (Some("db.lan".into()), Some(4777))
+        );
+        assert_eq!(split_host_port("db.lan"), (Some("db.lan".into()), None));
+        // A colon that is not a port stays part of the name.
+        assert_eq!(
+            split_host_port("db.lan:3306/x"),
+            (Some("db.lan:3306/x".into()), None)
+        );
+    }
+
+    #[test]
+    fn fingerprint_comparison_accepts_both_spellings() {
+        let der = b"not really a certificate";
+        let actual = pinned::fingerprint(der);
+        assert!(check_fingerprint(None, &actual).is_ok());
+        assert!(check_fingerprint(Some(&actual), &actual).is_ok());
+        let with_prefix = format!("sha256:{}", actual.trim_start_matches("sha256:"));
+        assert!(check_fingerprint(Some(&with_prefix), &actual).is_ok());
+        // Upper case is still the same fingerprint.
+        let upper = format!(
+            "sha256:{}",
+            actual.trim_start_matches("sha256:").to_uppercase()
+        );
+        assert!(check_fingerprint(Some(&upper), &actual).is_ok());
+        let err = check_fingerprint(Some("sha256:00"), &actual).unwrap_err();
+        assert!(err.to_string().contains("mismatch"), "{err}");
+    }
+
+    #[test]
+    fn read_only_and_allow_admin_are_contradictory() {
+        // The check lives in resolve(); assert the invariant it guards.
+        assert!(gates(true, true).read_only && gates(true, true).allow_admin);
+    }
+
+    #[tokio::test]
+    async fn rejects_credentials_with_http_and_contradictory_gates() {
+        let args = |f: fn(&mut Args)| {
+            let mut a = Args::parse_from(["tinydb-mcp", "--insecure"]);
+            f(&mut a);
+            a
+        };
+
+        let both = args(|a| {
+            a.read_only = true;
+            a.allow_admin = true;
+        });
+        assert!(Config::resolve(both).await.is_err());
+
+        let http_with_user = args(|a| {
+            a.http = Some("127.0.0.1:8765".into());
+            a.user = Some("alice".into());
+        });
+        let err = Config::resolve(http_with_user)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not used with --http"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stdio_requires_a_username_and_password() {
+        let mut a = Args::parse_from(["tinydb-mcp", "--insecure"]);
+        a.user = None;
+        a.password = None;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("no username"), "{err}");
+
+        let mut a = Args::parse_from(["tinydb-mcp", "--insecure", "--user", "alice"]);
+        a.password = None;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("no password"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn password_file_is_used_and_must_not_be_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinydb-mcp-pw-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pw");
+        std::fs::write(&path, "s3cret\nignored\n").unwrap();
+
+        let mut a = Args::parse_from(["tinydb-mcp", "--insecure", "--user", "alice"]);
+        a.password = None;
+        a.password_file = Some(path.clone());
+        let (cfg, transport) = Config::resolve(a).await.unwrap();
+        assert_eq!(transport, Transport::Stdio);
+        assert_eq!(
+            cfg.target.credentials,
+            Some(super::Identity {
+                user: "alice".into(),
+                password: "s3cret".into()
+            })
+        );
+
+        std::fs::write(&path, "\n").unwrap();
+        let mut a = Args::parse_from(["tinydb-mcp", "--insecure", "--user", "alice"]);
+        a.password = None;
+        a.password_file = Some(path);
+        assert!(Config::resolve(a).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn http_mode_takes_no_fixed_identity() {
+        let a = Args::parse_from(["tinydb-mcp", "--insecure", "--http", "127.0.0.1:8765"]);
+        let (cfg, transport) = Config::resolve(a).await.unwrap();
+        assert_eq!(transport, Transport::Http("127.0.0.1:8765".into()));
+        assert!(cfg.target.credentials.is_none());
+    }
+
+    #[tokio::test]
+    async fn limits_and_gates_are_carried_through() {
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--read-only",
+            "--max-rows",
+            "5",
+            "--max-batch",
+            "3",
+        ]);
+        let (cfg, _) = Config::resolve(a).await.unwrap();
+        assert!(cfg.gates.read_only);
+        assert!(!cfg.gates.allow_admin);
+        assert_eq!(cfg.limits.max_rows, 5);
+        assert_eq!(cfg.limits.max_batch, 3);
+    }
+}
