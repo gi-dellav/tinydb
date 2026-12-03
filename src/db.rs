@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
@@ -233,28 +233,64 @@ fn value_to_json(v: rusqlite::types::Value) -> Value {
     }
 }
 
+/// A pooled read-only connection plus the schema version its cached
+/// statements were compiled against. SQLite re-prepares a stale statement
+/// only at step time, so the column list read before that would be out of
+/// date — a schema bump clears the cache up front instead.
+struct ReadConn {
+    conn: rusqlite::Connection,
+    schema: i64,
+}
+
+/// `PRAGMA schema_version`: a cheap in-memory cookie, bumped on any DDL.
+fn schema_version(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("PRAGMA schema_version", [], |r| r.get(0))
+        .unwrap_or(-1)
+}
+
+impl ReadConn {
+    /// Drop cached statements compiled against an older schema.
+    fn ensure_current_schema(&mut self) {
+        let current = schema_version(&self.conn);
+        if current != self.schema {
+            self.conn.flush_prepared_statement_cache();
+            // Touching sqlite_schema is what makes SQLite reload its in-memory
+            // schema; without it the next prepare still reports old columns.
+            let _: Option<i64> = self
+                .conn
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+                .ok();
+            self.schema = current;
+        }
+    }
+}
+
 /// Open a read-only connection with pragmas applied once.
-fn open_read_conn(db_path: &PathBuf, cfg: &DbConfig) -> anyhow::Result<rusqlite::Connection> {
+fn open_read_conn(db_path: &PathBuf, cfg: &DbConfig) -> anyhow::Result<ReadConn> {
     let conn = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .with_context(|| format!("open {} readonly", db_path.display()))?;
     cfg.apply(&conn).context("apply pragmas")?;
-    Ok(conn)
+    let schema = schema_version(&conn);
+    Ok(ReadConn { conn, schema })
 }
 
 fn run_read(
-    conn: &rusqlite::Connection,
+    rc: &mut ReadConn,
     sql: &str,
     params: &[Value],
     max_rows: usize,
     max_bytes: usize,
     timeout_ms: u64,
 ) -> anyhow::Result<ReadResult> {
+    rc.ensure_current_schema();
+    let conn = &rc.conn;
     let _deadline = arm_deadline(conn, timeout_ms);
     let sql = single_statement(sql)?;
-    let mut stmt = conn.prepare(&sql).context("prepare")?;
+    // Cached: a repeated query reuses its parsed statement (parse+plan saved).
+    let mut stmt = conn.prepare_cached(&sql).context("prepare")?;
     if !stmt.readonly() {
         anyhow::bail!("read endpoint only accepts readonly statements (SELECT/WITH/EXPLAIN)");
     }
@@ -299,15 +335,59 @@ fn run_read(
 // Read pool: queue-less reads, one sharded pool of read-only conns per DB.
 // ---------------------------------------------------------------------------
 
-/// One pooled entry. `RwLock<HashMap<db, Mutex<Vec<Conn>>>>` shards the
-/// lock: readers on different DBs no longer serialize on one global Mutex,
-/// and hot checkouts on the same DB only take that DB's short Mutex.
-type PoolMap = RwLock<HashMap<String, Mutex<Vec<rusqlite::Connection>>>>;
+/// One per-DB shard: pooled conns plus a blocking limiter that caps live
+/// connections at `read_pool_size`. A burst of concurrent reads waits its
+/// turn instead of opening (and then dropping) a connection per request.
+struct Shard {
+    conns: Mutex<Vec<ReadConn>>,
+    free_slots: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Shard {
+    fn new(size: usize) -> Self {
+        Self {
+            conns: Mutex::new(Vec::new()),
+            free_slots: Mutex::new(size.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> ShardPermit {
+        let mut free = self.free_slots.lock().unwrap();
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap();
+        }
+        *free -= 1;
+        drop(free);
+        ShardPermit(self.clone())
+    }
+
+    fn release(&self) {
+        *self.free_slots.lock().unwrap() += 1;
+        self.freed.notify_one();
+    }
+}
+
+/// Holds one limiter slot for as long as a read is in flight.
+struct ShardPermit(Arc<Shard>);
+
+impl Drop for ShardPermit {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// `RwLock<HashMap<db, Shard>>` shards the lock: readers on different DBs
+/// never serialize, and hot checkouts on one DB only touch that shard.
+type PoolMap = RwLock<HashMap<String, Arc<Shard>>>;
 
 /// A checkout-able pool of read-only connections, keyed by db name.
 #[derive(Clone)]
 pub struct ReadPool {
     inner: Arc<PoolMap>,
+    /// Names already verified to exist: one `stat` per DB, not per query.
+    known: Arc<RwLock<HashSet<String>>>,
     paths: Option<Arc<TinyPaths>>,
     config: Arc<DbConfig>,
     stats: Arc<Stats>,
@@ -317,6 +397,7 @@ impl Default for ReadPool {
     fn default() -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
+            known: Arc::new(RwLock::new(HashSet::new())),
             paths: None,
             config: Arc::new(DbConfig::default()),
             stats: Arc::new(Stats::default()),
@@ -328,6 +409,7 @@ impl ReadPool {
     pub fn new(paths: Arc<TinyPaths>, config: Arc<DbConfig>, stats: Arc<Stats>) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
+            known: Arc::new(RwLock::new(HashSet::new())),
             paths: Some(paths),
             config,
             stats,
@@ -338,47 +420,65 @@ impl ReadPool {
     fn test_pool(root: std::path::PathBuf, config: DbConfig) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
+            known: Arc::new(RwLock::new(HashSet::new())),
             paths: Some(Arc::new(TinyPaths::from_root(root))),
             config: Arc::new(config),
             stats: Arc::new(Stats::default()),
         }
     }
 
-    fn checkout(
-        &self,
-        db: &str,
-    ) -> anyhow::Result<(rusqlite::Connection, PooledGuard<'_>)> {
+    /// Get (or create) `db`'s shard.
+    fn shard(&self, db: &str) -> Arc<Shard> {
+        if let Some(shard) = self.inner.read().unwrap().get(db) {
+            return shard.clone();
+        }
+        let max = self.config.read_pool_size.max(1);
+        self.inner
+            .write()
+            .unwrap()
+            .entry(db.to_string())
+            .or_insert_with(|| Arc::new(Shard::new(max)))
+            .clone()
+    }
+
+    fn checkout(&self, db: &str) -> anyhow::Result<(ReadConn, PooledGuard)> {
         let paths = self
             .paths
             .clone()
             .ok_or_else(|| anyhow::anyhow!("read pool has no paths"))?;
-        let db_path = paths.db_path(db)?;
-        if !db_path.exists() {
-            anyhow::bail!("database does not exist");
-        }
-        // Fast path: per-DB shard only.
-        let hit = {
-            let map = self.inner.read().unwrap();
-            match map.get(db) {
-                Some(shard) => shard.lock().unwrap().pop(),
-                None => None,
+        let shard = self.shard(db);
+        // Bounds live connections (and therefore pool churn) per DB.
+        let permit = shard.acquire();
+        let db_path = if self.known.read().unwrap().contains(db) {
+            paths.db_path(db)?
+        } else {
+            let path = paths.db_path(db)?;
+            if !path.exists() {
+                anyhow::bail!("database does not exist");
             }
+            self.known.write().unwrap().insert(db.to_string());
+            path
         };
-        if let Some(conn) = hit {
+        let guard = PooledGuard {
+            pool: self.inner.clone(),
+            shard: shard.clone(),
+            db: db.to_string(),
+            _permit: permit,
+        };
+        if let Some(conn) = shard.conns.lock().unwrap().pop() {
             self.stats.pool_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((conn, PooledGuard {
-                pool: &self.inner,
-                max_size: self.config.read_pool_size.max(1),
-                db: db.to_string(),
-            }));
+            return Ok((conn, guard));
         }
         self.stats.pool_misses.fetch_add(1, Ordering::Relaxed);
-        let conn = open_read_conn(&db_path, &self.config)?;
-        Ok((conn, PooledGuard {
-            pool: &self.inner,
-            max_size: self.config.read_pool_size.max(1),
-            db: db.to_string(),
-        }))
+        match open_read_conn(&db_path, &self.config) {
+            Ok(conn) => Ok((conn, guard)),
+            Err(e) => {
+                // File vanished or is unreadable: forget it so the next call
+                // re-checks instead of trusting a stale cache entry.
+                self.known.write().unwrap().remove(db);
+                Err(e)
+            }
+        }
     }
 
     /// Queue-less read: checkout (or open) a read-only connection, run the
@@ -391,11 +491,11 @@ impl ReadPool {
         let slow_ms = self.config.slow_ms;
         let timeout_ms = self.config.read_timeout_ms;
         let res = (|| {
-            let (conn, guard) = self.checkout(db)?;
-            // Buffer fully, then reset/clean the connection before release.
-            let res = run_read(&conn, sql, params, max_rows, max_bytes, timeout_ms);
-            ensure_autocommit(&conn);
-            conn.flush_prepared_statement_cache();
+            let (mut conn, guard) = self.checkout(db)?;
+            // Buffer fully, then reset the connection before release. The
+            // prepared-statement cache is kept across reads.
+            let res = run_read(&mut conn, sql, params, max_rows, max_bytes, timeout_ms);
+            ensure_autocommit(&conn.conn);
             guard.release(conn);
             res
         })();
@@ -408,11 +508,13 @@ impl ReadPool {
         res
     }
 
-    /// Drop every pooled connection for `db`, closing their file handles.
-    /// Used before deleting/renaming the DB file; a connection checked out
-    /// concurrently self-heals because `checkout` re-checks `exists()`.
+    /// Drop every pooled connection for `db`, closing their file handles, and
+    /// forget the cached existence check. Used before deleting/renaming the
+    /// DB file; a connection checked out concurrently is closed on release
+    /// instead of being pooled again (`Arc::ptr_eq` check).
     pub fn evict(&self, db: &str) {
         self.inner.write().unwrap().remove(db);
+        self.known.write().unwrap().remove(db);
     }
 
     #[cfg(test)]
@@ -421,41 +523,30 @@ impl ReadPool {
             .read()
             .unwrap()
             .get(db)
-            .map(|s| s.lock().unwrap().len())
+            .map(|s| s.conns.lock().unwrap().len())
             .unwrap_or(0)
     }
 }
 
 /// Returns its connection to the pool when given one, or does nothing.
-struct PooledGuard<'a> {
-    pool: &'a PoolMap,
-    max_size: usize,
+struct PooledGuard {
+    pool: Arc<PoolMap>,
+    shard: Arc<Shard>,
     db: String,
+    /// Released (last) on drop, after the connection is back in the pool.
+    _permit: ShardPermit,
 }
 
-impl PooledGuard<'_> {
-    fn release(mut self, conn: rusqlite::Connection) {
-        let map = self.pool.read().unwrap();
-        if let Some(shard) = map.get(&self.db) {
-            let mut conns = shard.lock().unwrap();
-            if conns.len() < self.max_size {
-                conns.push(conn);
-                return;
-            }
-            // pool full for this DB: drop (close) the extra connection.
-            return;
+impl PooledGuard {
+    fn release(self, conn: ReadConn) {
+        // Only feed the shard still registered for this name: after eviction
+        // (db_drop) the handle must be closed, not reused against a file that
+        // may already be gone or recreated.
+        let current = self.pool.read().unwrap().get(&self.db).cloned();
+        if current.is_some_and(|s| Arc::ptr_eq(&s, &self.shard)) {
+            self.shard.conns.lock().unwrap().push(conn);
         }
-        drop(map);
-        // First connection for this DB: create the shard.
-        let mut map = self.pool.write().unwrap();
-        let shard = map
-            .entry(std::mem::take(&mut self.db))
-            .or_insert_with(|| Mutex::new(Vec::new()));
-        let mut conns = shard.lock().unwrap();
-        if conns.len() < self.max_size {
-            conns.push(conn);
-        }
-        // else drop: raced with another inserter, pool full.
+        // Dropping `conn` closes it; the limiter slot frees on drop.
     }
 }
 
@@ -697,7 +788,7 @@ fn exec_one(
     stmt: &WriteStmt,
 ) -> anyhow::Result<WriteResult> {
     let sql = single_statement(&stmt.sql)?;
-    let mut prepared = conn.prepare(&sql).context("prepare")?;
+    let mut prepared = conn.prepare_cached(&sql).context("prepare")?;
     if prepared.parameter_count() != stmt.params.len() {
         anyhow::bail!(
             "param count mismatch: statement wants {}, got {}",
@@ -739,7 +830,9 @@ fn writer_loop(
             return;
         }
     };
-    let slow_ms = config.slow_ms;
+    // WAL sidecar path (size-triggered checkpoints) + group counter.
+    let db_path = paths.db_path(&db).ok();
+    let mut groups: u64 = 0;
     // Idle-driven `PRAGMA optimize`: run maintenance when the queue drains
     // instead of on a timer (no extra threads, no wakeups for idle DBs).
     // Also runs once on shutdown.
@@ -748,49 +841,22 @@ fn writer_loop(
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(job) => {
                 idle_streak = 0;
-                match job {
-                    WriteReq::One { stmt, reply } => {
-                        let t0 = std::time::Instant::now();
-                        let res = run_single_write(&mut conn, &paths, &config, &db, &stmt);
-                        let ms = t0.elapsed().as_millis() as u64;
-                        let slow = slow_ms > 0 && ms >= slow_ms;
-                        if slow {
-                            eprintln!(
-                                "slow write on {db} ({ms}ms): {}",
-                                truncate_sql(&stmt.sql)
-                            );
-                        }
-                        let ok = res.is_ok();
-                        stats.record_write(ok, ms, slow);
-                        match res {
-                            Ok(w) => {
-                                let _ = reply.send(Ok(w));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(format!("{e:#}")));
-                            }
-                        }
+                // Group commit: fold everything already queued into ONE
+                // transaction, so N waiting writers cost one fsync instead of
+                // N. Capped so one client's backlog can't stall the others.
+                let mut group = vec![job];
+                while group.len() < MAX_GROUP_JOBS {
+                    match rx.try_recv() {
+                        Ok(j) => group.push(j),
+                        Err(_) => break,
                     }
-                    WriteReq::Batch { stmts, reply } => {
-                        let t0 = std::time::Instant::now();
-                        let n = stmts.len();
-                        let res = run_batch_write(&mut conn, &paths, &config, &db, &stmts);
-                        let ms = t0.elapsed().as_millis() as u64;
-                        let slow = slow_ms > 0 && ms >= slow_ms;
-                        if slow {
-                            eprintln!("slow write_batch on {db} ({ms}ms, {n} stmts)");
-                        }
-                        let ok = res.is_ok();
-                        stats.record_batch(ok, ms, slow, n as u64);
-                        match res {
-                            Ok(b) => {
-                                let _ = reply.send(Ok(b));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(format!("{e:#}")));
-                            }
-                        }
-                    }
+                }
+                run_group(&mut conn, &paths, &config, &stats, &db, group);
+                groups += 1;
+                if groups.is_multiple_of(CHECKPOINT_EVERY_GROUPS)
+                    && let Some(p) = db_path.as_deref()
+                {
+                    DbConfig::checkpoint_if_large(&conn, p);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -813,91 +879,170 @@ fn writer_loop(
     }
 }
 
-/// Single statement in its own transaction. Reopens the connection once on
-/// poison errors (corruption/lock wedge) so one bad DB never wedges its queue.
-fn run_single_write(
+/// Jobs folded into one transaction at most (bounds latency and memory when a
+/// client dumps a large backlog into the queue).
+const MAX_GROUP_JOBS: usize = 256;
+
+/// Groups between WAL-size checks: at most one extra `stat` per this many.
+const CHECKPOINT_EVERY_GROUPS: u64 = 16;
+
+/// Per-job outcome of a group commit.
+enum GroupOutcome {
+    One(WriteResult),
+    Batch(BatchResult),
+}
+
+/// Run one queue group inside a SINGLE transaction (group commit): each job
+/// gets its own SAVEPOINT, so a failing statement rolls back only itself,
+/// while every success shares one COMMIT (= one fsync). Replies are sent only
+/// after the commit, so a client is never told "ok" for a rolled-back write.
+fn run_group(
     conn: &mut rusqlite::Connection,
     paths: &Arc<TinyPaths>,
     config: &Arc<DbConfig>,
+    stats: &Stats,
     db: &str,
-    stmt: &WriteStmt,
-) -> anyhow::Result<WriteResult> {
+    jobs: Vec<WriteReq>,
+) {
+    let n = jobs.len();
+    let mut results: Vec<(Result<GroupOutcome, String>, u64)> = Vec::with_capacity(n);
+    let mut fatal: Option<anyhow::Error> = None;
+
     ensure_autocommit(conn);
-    conn.execute_batch("BEGIN IMMEDIATE").context("begin")?;
-    // Scoped so the deadline guard is cleared before any reopen below.
-    let step = {
-        let _deadline = arm_deadline(conn, config.write_timeout_ms);
-        exec_one(conn, stmt)
-    };
-    match step {
-        Ok(r) => {
-            conn.execute_batch("COMMIT").context("commit")?;
-            Ok(r)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            if is_poison_error(&e) {
-                match open_writer_conn(paths, config, db) {
-                    Ok(c) => *conn = c,
-                    Err(re) => anyhow::bail!("{e:#}; reopen failed: {re:#}"),
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE").context("begin") {
+        fatal = Some(e);
+    } else {
+        for job in jobs.iter() {
+            let t0 = std::time::Instant::now();
+            let res = exec_job(conn, job, config.write_timeout_ms);
+            let ms = t0.elapsed().as_millis() as u64;
+            match res {
+                Ok(o) => results.push((Ok(o), ms)),
+                Err(e) => {
+                    // An interrupt or a poison error can take the whole
+                    // transaction with it (SQLite auto-rolls back), so the
+                    // group is only salvageable while BEGIN still stands.
+                    let lost_txn = conn.is_autocommit();
+                    results.push((Err(format!("{e:#}")), ms));
+                    if lost_txn || is_poison_error(&e) {
+                        fatal = Some(e);
+                        break;
+                    }
                 }
             }
+        }
+        match &fatal {
+            None => {
+                if let Err(e) = conn.execute_batch("COMMIT").context("commit") {
+                    let msg = format!("{e:#}");
+                    for r in results.iter_mut() {
+                        r.0 = Err(msg.clone());
+                    }
+                    fatal = Some(e);
+                }
+            }
+            Some(_) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+    }
+
+    // A fatal error undid the whole group, including the jobs that had already
+    // succeeded: none of them may be reported as committed.
+    if let Some(e) = &fatal {
+        let msg = format!("{e:#}");
+        for r in results.iter_mut() {
+            r.0 = Err(msg.clone());
+        }
+        while results.len() < n {
+            results.push((Err(msg.clone()), 0));
+        }
+        if is_poison_error(e) {
+            match open_writer_conn(paths, config, db) {
+                Ok(c) => *conn = c,
+                Err(re) => eprintln!("reopen {db} failed: {re:#}"),
+            }
+        }
+    }
+
+    let slow_ms = config.slow_ms;
+    for (job, (res, ms)) in jobs.into_iter().zip(results) {
+        match job {
+            WriteReq::One { stmt, reply } => {
+                let slow = slow_ms > 0 && ms >= slow_ms;
+                if slow {
+                    eprintln!("slow write on {db} ({ms}ms): {}", truncate_sql(&stmt.sql));
+                }
+                stats.record_write(res.is_ok(), ms, slow);
+                let out = match res {
+                    Ok(GroupOutcome::One(w)) => Ok(w),
+                    Ok(GroupOutcome::Batch(_)) => Err("internal: mismatched group result".into()),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(out);
+            }
+            WriteReq::Batch { stmts, reply } => {
+                let count = stmts.len() as u64;
+                let slow = slow_ms > 0 && ms >= slow_ms;
+                if slow {
+                    eprintln!("slow write_batch on {db} ({ms}ms, {count} stmts)");
+                }
+                stats.record_batch(res.is_ok(), ms, slow, count);
+                let out = match res {
+                    Ok(GroupOutcome::Batch(b)) => Ok(b),
+                    Ok(GroupOutcome::One(_)) => Err("internal: mismatched group result".into()),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(out);
+            }
+        }
+    }
+}
+
+/// One job, wrapped in its own savepoint: a failing statement rolls back only
+/// its own work, leaving the rest of the group to commit together.
+fn exec_job(
+    conn: &rusqlite::Connection,
+    job: &WriteReq,
+    timeout_ms: u64,
+) -> anyhow::Result<GroupOutcome> {
+    // Per-job deadline: a runaway statement must not consume the budget of the
+    // statements queued behind it in the same group.
+    let _deadline = arm_deadline(conn, timeout_ms);
+    conn.execute_batch("SAVEPOINT tinydb_job").context("savepoint")?;
+    let res = match job {
+        WriteReq::One { stmt, .. } => exec_one(conn, stmt).map(GroupOutcome::One),
+        WriteReq::Batch { stmts, .. } => exec_batch(conn, stmts).map(GroupOutcome::Batch),
+    };
+    match res {
+        Ok(o) => {
+            conn.execute_batch("RELEASE tinydb_job").context("release savepoint")?;
+            Ok(o)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO tinydb_job; RELEASE tinydb_job");
             Err(e)
         }
     }
 }
 
-/// Atomic batch: ALL statements inside ONE transaction. Any failure rolls
-/// back the whole batch (all-or-nothing — what logistics CSV imports and
-/// marketing list uploads need).
-fn run_batch_write(
-    conn: &mut rusqlite::Connection,
-    paths: &Arc<TinyPaths>,
-    config: &Arc<DbConfig>,
-    db: &str,
-    stmts: &[WriteStmt],
-) -> anyhow::Result<BatchResult> {
-    ensure_autocommit(conn);
-    conn.execute_batch("BEGIN IMMEDIATE").context("begin")?;
+/// All statements of one batch, all-or-nothing: the caller's savepoint is the
+/// boundary (what logistics CSV imports and marketing list uploads need).
+fn exec_batch(conn: &rusqlite::Connection, stmts: &[WriteStmt]) -> anyhow::Result<BatchResult> {
     let mut rows_affected: usize = 0;
     let mut last_insert_rowid: i64 = 0;
-    let mut step_err: Option<anyhow::Error> = None;
-    // Scoped so the deadline guard is cleared before any reopen below.
-    {
-        let _deadline = arm_deadline(conn, config.write_timeout_ms);
-        for stmt in stmts {
-            match exec_one(conn, stmt) {
-                Ok(w) => {
-                    rows_affected += w.rows_affected;
-                    last_insert_rowid = w.last_insert_rowid;
-                }
-                Err(e) => {
-                    step_err = Some(e);
-                    break;
-                }
-            }
-        }
+    for stmt in stmts {
+        let w = exec_one(conn, stmt)?;
+        rows_affected += w.rows_affected;
+        last_insert_rowid = w.last_insert_rowid;
     }
-    match step_err {
-        None => {
-            conn.execute_batch("COMMIT").context("commit")?;
-            Ok(BatchResult {
-                rows_affected,
-                last_insert_rowid,
-                statements: stmts.len(),
-            })
-        }
-        Some(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            if is_poison_error(&e) {
-                match open_writer_conn(paths, config, db) {
-                    Ok(c) => *conn = c,
-                    Err(re) => anyhow::bail!("{e:#}; reopen failed: {re:#}"),
-                }
-            }
-            Err(e)
-        }
-    }
+    Ok(BatchResult {
+        rows_affected,
+        last_insert_rowid,
+        statements: stmts.len(),
+    })
 }
 
 #[cfg(test)]
@@ -1276,4 +1421,128 @@ mod tests {
         assert!(reads.pooled_count("p") <= 2);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn group_commit_isolates_failing_writes() {
+        let root = temp_root("group");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("g", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+            .await
+            .unwrap();
+        // Mixed traffic: a queue group must commit every good statement and
+        // roll back only the bad one (per-job savepoints).
+        let mut handles = Vec::new();
+        for i in 0..40 {
+            let w = writes.clone();
+            handles.push(tokio::spawn(async move {
+                let res = if i % 2 == 0 {
+                    w.submit("g", format!("INSERT INTO t(v) VALUES('v{i}')"), vec![]).await
+                } else {
+                    w.submit("g", "INSERT INTO nope(v) VALUES('x')".into(), vec![]).await
+                };
+                (i, res)
+            }));
+        }
+        for h in handles {
+            let (i, res) = h.await.unwrap();
+            if i % 2 == 0 {
+                assert!(res.is_ok(), "good write {i} failed: {res:?}", );
+            } else {
+                assert!(res.is_err(), "write into a missing table must fail");
+            }
+        }
+        let no_params: Vec<Value> = vec![];
+        let r = reads.read("g", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+        assert_eq!(r.rows[0][0], Value::from(20), "good writes all committed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cached_statement_survives_schema_change() {
+        let root = temp_root("stmtcache");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("c", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        let no_params: Vec<Value> = vec![];
+        let before = reads.read("c", "SELECT * FROM t", &no_params).unwrap();
+        assert_eq!(before.columns.len(), 1);
+        // The statement stays in the pool's prepared cache; SQLite must
+        // re-prepare it against the new schema instead of failing.
+        writes
+            .submit("c", "ALTER TABLE t ADD COLUMN extra TEXT".into(), vec![])
+            .await
+            .unwrap();
+        let after = reads.read("c", "SELECT * FROM t", &no_params).unwrap();
+        assert_eq!(after.columns.len(), 2, "cached statement re-prepared");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_existence_check_is_cached_and_invalidated() {
+        let root = temp_root("exists");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        let no_params: Vec<Value> = vec![];
+        assert!(reads.read("later", "SELECT 1", &no_params).is_err());
+        writes
+            .submit("later", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        // Now cached as existing: repeated reads still work.
+        reads.read("later", "SELECT * FROM t", &no_params).unwrap();
+        reads.read("later", "SELECT * FROM t", &no_params).unwrap();
+        assert!(reads.known.read().unwrap().contains("later"));
+        // Eviction (what db_drop calls) must forget it again.
+        reads.evict("later");
+        std::fs::remove_file(paths.db_path("later").unwrap()).unwrap();
+        assert!(reads.read("later", "SELECT 1", &no_params).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pool_limiter_caps_concurrent_connections() {
+        let root = temp_root("limiter");
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(
+            root.clone(),
+            DbConfig {
+                read_pool_size: 2,
+                ..DbConfig::default()
+            },
+        );
+        writes
+            .submit("l", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        // Burst bigger than the pool: every read still completes, but the
+        // limiter keeps live connections at the configured size.
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let r = reads.clone();
+            handles.push(std::thread::spawn(move || {
+                let no_params: Vec<Value> = vec![];
+                r.read("l", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+                r.pooled_count("l")
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap() <= 2);
+        }
+        assert!(reads.pooled_count("l") <= 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
+

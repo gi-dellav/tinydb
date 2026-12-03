@@ -49,6 +49,12 @@ pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 /// Cap the on-disk WAL, in bytes.
 pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
+/// Parsed statements a connection keeps ready (hot SQL skips parse+plan).
+pub const STATEMENT_CACHE_CAPACITY: usize = 64;
+
+/// Checkpoint the WAL once it grows past this size.
+pub const WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// `min(4, cpu_count)` — more readers than this just multiply cache cost.
 fn default_read_pool() -> usize {
     std::thread::available_parallelism()
@@ -120,7 +126,24 @@ impl DbConfig {
             self.synchronous(),
             self.temp_store()
         ))?;
+        // Keep parsed statements on the connection: a query the client repeats
+        // (every dashboard poll) then costs one `sqlite3_prepare` less.
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         Ok(())
+    }
+
+    /// Passive checkpoint once the `-wal` sidecar passes
+    /// `WAL_CHECKPOINT_BYTES`, so a sustained write stream never leaves reads
+    /// scanning an ever-growing WAL index (`wal_autocheckpoint` is off).
+    pub fn checkpoint_if_large(conn: &rusqlite::Connection, db_path: &std::path::Path) {
+        let wal = std::path::PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        let large = std::fs::metadata(&wal)
+            .map(|m| m.len() >= WAL_CHECKPOINT_BYTES)
+            .unwrap_or(false);
+        if large {
+            // PASSIVE never waits on readers: the writer must not stall.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
     }
 
     /// Run planner maintenance. Called when a writer thread goes idle and

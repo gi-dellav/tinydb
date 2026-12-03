@@ -37,7 +37,7 @@ fn kv2(l1: &str, v1: &str, l2: &str, v2: &str) {
 }
 
 fn usage() -> &'static str {
-    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
+    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
 }
 
 #[tokio::main]
@@ -97,6 +97,10 @@ async fn main() -> anyhow::Result<()> {
             }
             "--sync-full" => {
                 sync_full = true;
+            }
+            // WAL + NORMAL: the fsync-free commit most deployments want.
+            "--sync-normal" => {
+                sync_full = false;
             }
             "--max-rows" => {
                 let v = args.next().ok_or_else(|| {
