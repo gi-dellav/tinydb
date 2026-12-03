@@ -9,8 +9,9 @@
 /// - `busy_timeout=5000`: wait instead of failing instantly on lock contention.
 /// - `temp_store=DEFAULT|MEMORY`: DEFAULT/FILE spills sort/temp tables to disk
 ///   (bounded RAM on small hardware); MEMORY keeps them in RAM.
-/// - `cache_size`: negative = KiB (e.g. -16000 ≈ 16 MiB page cache per conn).
-/// - `mmap_size`: memory-mapped I/O window (default 256 MiB).
+/// - `cache_size`: negative = KiB (e.g. -32768 = 32 MiB page cache per conn).
+/// - `mmap_size`: memory-mapped I/O window (default 0: mmap off, so the page
+///   cache is the only cache and mapped pages never inflate RSS).
 /// - `wal_autocheckpoint=0`: disable the per-write auto-checkpoint; the writer
 ///   thread runs a passive checkpoint when its queue goes idle instead.
 /// - `journal_size_limit`: cap WAL file size (64 MiB).
@@ -69,8 +70,8 @@ impl Default for DbConfig {
             sync_full: true,
             max_rows: 10_000,
             temp_store_memory: false,
-            cache_mb: 16,
-            mmap_mb: 256,
+            cache_mb: 32,
+            mmap_mb: 0,
             read_pool_size: default_read_pool(),
             slow_ms: 100,
             max_conns: 64,
@@ -202,8 +203,8 @@ mod tests {
     #[test]
     fn sme_defaults_take_effect() {
         let cfg = DbConfig::default();
-        assert_eq!(cfg.cache_mb, 16);
-        assert_eq!(cfg.mmap_mb, 256);
+        assert_eq!(cfg.cache_mb, 32);
+        assert_eq!(cfg.mmap_mb, 0);
         assert!(cfg.read_pool_size <= 4);
         assert_eq!(cfg.write_timeout_ms, 7_500);
         assert_eq!(cfg.read_timeout_ms, 30_000);
@@ -211,7 +212,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         cfg.apply(&conn).unwrap();
         let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(cache, -16384, "16 MiB page cache in KiB");
+        assert_eq!(cache, -32768, "32 MiB page cache in KiB");
         let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         assert_eq!(fk, 1, "FK enforcement on");
         let ts: i64 = conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
@@ -231,7 +232,7 @@ mod tests {
         cfg.apply(&fconn).unwrap();
         // mmap_size only reports a value on file-backed DBs (:memory: has none).
         let mmap: i64 = fconn.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(mmap, 256 * 1024 * 1024);
+        assert_eq!(mmap, 0, "mmap disabled by default");
         let ckpt: i64 = fconn
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
             .unwrap();

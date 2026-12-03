@@ -51,8 +51,8 @@ async fn main() -> anyhow::Result<()> {
     let mut sync_full = true;
     let mut max_rows: usize = 10_000;
     let mut temp_store_memory = false;
-    let mut cache_mb: u64 = 16;
-    let mut mmap_mb: u64 = 256;
+    let mut cache_mb: u64 = 32;
+    let mut mmap_mb: u64 = 0;
     let mut read_pool_size: usize = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
