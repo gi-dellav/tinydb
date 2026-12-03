@@ -1952,6 +1952,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tinydb-proto-lib",
  "tokio",
  "tokio-rustls",
 ]
@@ -1961,21 +1962,43 @@ name = "tinydb-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
  "clap",
+ "dirs",
+ "rpassword",
+ "rustls",
+ "serde_json",
+ "tinydb-client-lib",
+ "tinydb-proto-lib",
+ "tokio",
+]
+
+[[package]]
+name = "tinydb-client-lib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
  "dirs",
  "keyring",
  "rcgen",
- "rpassword",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tinydb-proto-lib",
  "tokio",
  "tokio-rustls",
  "toml",
+]
+
+[[package]]
+name = "tinydb-proto-lib"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

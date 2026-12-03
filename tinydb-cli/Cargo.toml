@@ -5,20 +5,11 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-base64 = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7.0.0"
-keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 rpassword = "7.5.5"
 rustls = "0.23.45"
-rustls-pemfile = "2.2.0"
-rustls-pki-types = "1.15.1"
-serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-sha2 = "0.11.3"
+tinydb-client-lib = { path = "../tinydb-client-lib" }
+tinydb-proto-lib = { path = "../tinydb-proto-lib" }
 tokio = { version = "1.53.2", features = ["full"] }
-tokio-rustls = "0.26.6"
-toml = "1.2.3"
-
-[dev-dependencies]
-rcgen = "0.14.10"

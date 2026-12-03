@@ -59,7 +59,6 @@ impl PinnedCert {
         &self.fingerprint
     }
 
-    #[cfg(test)]
     pub fn der(&self) -> &[u8] {
         self.der.as_ref()
     }
@@ -174,6 +173,42 @@ pub fn insecure_config() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
+/// Connect without verification and return the certificate the server
+/// presents (DER). Used to pin a server on first contact.
+pub async fn fetch_cert(host: &str, port: u16) -> anyhow::Result<Vec<u8>> {
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(insecure_config()));
+    let tcp = tokio::net::TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("connect to {host}:{port}"))?;
+    let server_name = host
+        .to_string()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid host name '{host}'"))?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .context("TLS handshake")?;
+    let (_, conn) = tls.get_ref();
+    let cert = conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or_else(|| anyhow::anyhow!("server presented no certificate"))?;
+    Ok(cert.as_ref().to_vec())
+}
+
+/// DER -> PEM, so a fetched certificate can be shown, stored and re-read.
+pub fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,15 +216,13 @@ mod tests {
     /// Self-signed DER certs, generated locally (no fixtures needed).
     fn cert(tag: &str) -> Vec<u8> {
         let mut params = rcgen::CertificateParams::new(vec![tag.to_string()]).unwrap();
-        params.subject_alt_names = vec![rcgen::SanType::DnsName(tag.to_string().try_into().unwrap())];
+        params.subject_alt_names =
+            vec![rcgen::SanType::DnsName(tag.to_string().try_into().unwrap())];
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
     }
 
-    fn verify(
-        pin: &PinnedCert,
-        presented: &[u8],
-    ) -> Result<ServerCertVerified, Error> {
+    fn verify(pin: &PinnedCert, presented: &[u8]) -> Result<ServerCertVerified, Error> {
         pin.verify_server_cert(
             &CertificateDer::from(presented.to_vec()),
             &[],
@@ -222,11 +255,7 @@ mod tests {
     #[test]
     fn parses_pem_and_der_alike() {
         let der = cert("pem");
-        let b64 = {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.encode(&der)
-        };
-        let pem = format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n");
+        let pem = der_to_pem(&der);
         let from_pem = PinnedCert::from_bytes(pem.as_bytes()).unwrap();
         let from_der = PinnedCert::from_bytes(&der).unwrap();
         assert_eq!(from_pem.fingerprint(), from_der.fingerprint());
@@ -238,5 +267,15 @@ mod tests {
     #[test]
     fn rejects_empty_input() {
         assert!(PinnedCert::from_bytes(b"").is_err());
+    }
+
+    #[test]
+    fn pem_roundtrip() {
+        let der: Vec<u8> = (0..200u8).collect();
+        let pem = der_to_pem(&der);
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(pem.trim_end().ends_with("-----END CERTIFICATE-----"));
+        let parsed = PinnedCert::from_bytes(pem.as_bytes()).unwrap();
+        assert_eq!(parsed.der(), der.as_slice());
     }
 }

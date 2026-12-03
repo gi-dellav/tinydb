@@ -107,12 +107,15 @@ impl Store {
     pub fn get(&self, name: &str) -> anyhow::Result<Option<Profile>> {
         match &self.backend {
             Backend::Keyring => match entry(name)?.get_password() {
-                Ok(json) => Ok(Some(
-                    serde_json::from_str(&json)
-                        .with_context(|| format!("saved profile '{name}' is corrupt"))?,
-                )),
+                Ok(json) => {
+                    Ok(Some(serde_json::from_str(&json).with_context(|| {
+                        format!("saved profile '{name}' is corrupt")
+                    })?))
+                }
                 Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(anyhow::Error::new(e).context(format!("read keyring entry '{name}'"))),
+                Err(e) => {
+                    Err(anyhow::Error::new(e).context(format!("read keyring entry '{name}'")))
+                }
             },
             Backend::File(path) => Ok(read_file(path)?.servers.get(name).cloned()),
         }
@@ -122,9 +125,9 @@ impl Store {
         match &self.backend {
             Backend::Keyring => {
                 let json = serde_json::to_string(profile)?;
-                entry(name)?
-                    .set_password(&json)
-                    .map_err(|e| anyhow::Error::new(e).context(format!("store keyring entry '{name}'")))?;
+                entry(name)?.set_password(&json).map_err(|e| {
+                    anyhow::Error::new(e).context(format!("store keyring entry '{name}'"))
+                })?;
                 let mut names = self.names()?;
                 if !names.iter().any(|n| n == name) {
                     names.push(name.to_string());
@@ -147,8 +150,9 @@ impl Store {
                 match entry(name)?.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => {}
                     Err(e) => {
-                        return Err(anyhow::Error::new(e)
-                            .context(format!("delete keyring entry '{name}'")))
+                        return Err(
+                            anyhow::Error::new(e).context(format!("delete keyring entry '{name}'"))
+                        );
                     }
                 }
                 let names: Vec<String> = self.names()?.into_iter().filter(|n| n != name).collect();
@@ -202,7 +206,7 @@ impl Store {
                     None => match e.delete_credential() {
                         Ok(()) | Err(keyring::Error::NoEntry) => {}
                         Err(e) => {
-                            return Err(anyhow::Error::new(e).context("clear keyring default"))
+                            return Err(anyhow::Error::new(e).context("clear keyring default"));
                         }
                     },
                 }

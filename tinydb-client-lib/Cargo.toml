@@ -1,0 +1,31 @@
+[package]
+name = "tinydb-client-lib"
+version = "0.1.0"
+edition = "2024"
+description = "Transport, TLS pinning and saved-server storage for tinydb clients"
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = "0.23.1"
+rustls = "0.23.45"
+rustls-pemfile = "2.2.0"
+rustls-pki-types = "1.15.1"
+serde_json = "1.0.151"
+sha2 = "0.11.3"
+tinydb-proto-lib = { path = "../tinydb-proto-lib" }
+tokio = { version = "1.53.2", features = ["full"] }
+tokio-rustls = "0.26.6"
+
+# `store` (saved servers + keyring) is optional: the keyring crates do not
+# build for wasm targets, which a browser client would need.
+dirs = { version = "7.0.0", optional = true }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"], optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+toml = { version = "1.2.3", optional = true }
+
+[features]
+default = ["store"]
+store = ["dep:dirs", "dep:keyring", "dep:serde", "dep:toml"]
+
+[dev-dependencies]
+rcgen = "0.14.10"

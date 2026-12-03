@@ -3,14 +3,10 @@ use std::io::{BufRead, IsTerminal, Write as _};
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio_rustls::TlsConnector;
-
-mod pinned;
-mod store;
-
-use pinned::PinnedCert;
-use store::{DEFAULT_PORT, Profile, Store};
+use tinydb_client_lib::Client;
+use tinydb_client_lib::pinned::{self, PinnedCert};
+use tinydb_client_lib::store::{DEFAULT_PORT, Profile, Store};
+use tinydb_proto_lib::{OP_READ, OP_WRITE, Response};
 
 /// tinydb command-line client.
 ///
@@ -326,11 +322,11 @@ async fn resolve(cli: &Cli, store: &Store) -> anyhow::Result<Target> {
     } else if let Some(pem) = saved.as_ref().and_then(|p| p.cert_pem.clone()) {
         Some(pem)
     } else if want_fetch {
-        let der = fetch_cert(&host, port).await?;
+        let der = pinned::fetch_cert(&host, port).await?;
         let fingerprint = pinned::fingerprint(&der);
         check_fingerprint(cli.fingerprint.as_deref(), &fingerprint)?;
         eprintln!("pinned {fingerprint} for {host}:{port}");
-        Some(der_to_pem(&der))
+        Some(pinned::der_to_pem(&der))
     } else if let Some(path) = default_cert_path().filter(|p| p.exists()) {
         Some(read_pem_file(&path.to_string_lossy())?)
     } else {
@@ -439,41 +435,6 @@ fn check_fingerprint(expected: Option<&str>, actual: &str) -> anyhow::Result<()>
         anyhow::bail!("fingerprint mismatch: expected {expected}, server presented {actual}");
     }
     Ok(())
-}
-
-/// Connect without verification and return the certificate the server
-/// presents (DER). Used to pin a server on first contact.
-async fn fetch_cert(host: &str, port: u16) -> anyhow::Result<Vec<u8>> {
-    let connector = TlsConnector::from(std::sync::Arc::new(pinned::insecure_config()));
-    let tcp = tokio::net::TcpStream::connect((host, port))
-        .await
-        .with_context(|| format!("connect to {host}:{port}"))?;
-    let server_name = host
-        .to_string()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid host name '{host}'"))?;
-    let tls = connector
-        .connect(server_name, tcp)
-        .await
-        .context("TLS handshake")?;
-    let (_, conn) = tls.get_ref();
-    let cert = conn
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .ok_or_else(|| anyhow::anyhow!("server presented no certificate"))?;
-    Ok(cert.as_ref().to_vec())
-}
-
-fn der_to_pem(der: &[u8]) -> String {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
-    for chunk in b64.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        out.push('\n');
-    }
-    out.push_str("-----END CERTIFICATE-----\n");
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -609,13 +570,13 @@ async fn add_server(store: &Store, a: &AddServerArgs) -> anyhow::Result<()> {
     } else if let Some(path) = &a.cert {
         Some(read_pem_file(path)?)
     } else {
-        let der = fetch_cert(&host, port)
+        let der = pinned::fetch_cert(&host, port)
             .await
             .with_context(|| format!("fetch certificate from {host}:{port}"))?;
         let fingerprint = pinned::fingerprint(&der);
         check_fingerprint(a.fingerprint.as_deref(), &fingerprint)?;
         println!("pinned {fingerprint} from {host}:{port}");
-        Some(der_to_pem(&der))
+        Some(pinned::der_to_pem(&der))
     };
 
     // Verify the credentials before saving anything, so a typo cannot leave a
@@ -666,13 +627,13 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
         Command::Read(q) => {
             let sql = sql_or_stdin(q.sql)?;
             let params = parse_params(&q.params)?;
-            let resp = client.query("read", &q.db, &sql, &params).await?;
+            let resp = client.query(OP_READ, &q.db, &sql, &params).await?;
             print_read(&resp, as_json)?;
         }
         Command::Write(q) => {
             let sql = sql_or_stdin(q.sql)?;
             let params = parse_params(&q.params)?;
-            let resp = client.query("write", &q.db, &sql, &params).await?;
+            let resp = client.query(OP_WRITE, &q.db, &sql, &params).await?;
             print_write(&resp, as_json)?;
         }
         Command::Batch(b) => {
@@ -687,31 +648,27 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
         // Handled before connecting.
         Command::Server(_) => {}
         Command::Stats => {
-            let resp = client.send(json!({"op": "stats"})).await?;
-            check_ok(&resp)?;
+            let resp = client.stats().await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
-                print_stats(&resp["stats"])?;
+                let stats = resp.stats.clone().unwrap_or_default();
+                print_stats(&stats)?;
             }
         }
         Command::Db(d) => match d.command {
             DbCommand::List => {
-                let resp = client.send(json!({"op": "db_list"})).await?;
-                check_ok(&resp)?;
+                let resp = client.db_list().await?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                 } else {
-                    for name in resp["databases"].as_array().cloned().unwrap_or_default() {
-                        println!("{}", name.as_str().unwrap_or("?"));
+                    for name in resp.databases.unwrap_or_default() {
+                        println!("{name}");
                     }
                 }
             }
             DbCommand::Create { database } => {
-                let resp = client
-                    .send(json!({"op": "db_create", "db": database}))
-                    .await?;
-                check_ok(&resp)?;
+                let resp = client.db_create(&database).await?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                 } else {
@@ -725,10 +682,7 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                          (pass --yes to drop without confirmation)"
                     );
                 }
-                let resp = client
-                    .send(json!({"op": "db_drop", "db": database}))
-                    .await?;
-                check_ok(&resp)?;
+                let resp = client.db_drop(&database).await?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                 } else {
@@ -740,7 +694,7 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
             UsersCommand::List => {
                 let resp = client
                     .query(
-                        "read",
+                        OP_READ,
                         "#users",
                         "SELECT username, role FROM users ORDER BY username",
                         &[],
@@ -758,7 +712,7 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                 // Bound params: usernames/passwords never reach SQL text.
                 let resp = client
                     .query(
-                        "write",
+                        OP_WRITE,
                         "#users",
                         "INSERT INTO users(username, password_hash, role) \
                          VALUES(?1, hash_password(?2), ?3)",
@@ -773,16 +727,15 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
             UsersCommand::Remove { username } => {
                 let resp = client
                     .query(
-                        "write",
+                        OP_WRITE,
                         "#users",
                         "DELETE FROM users WHERE username = ?1",
                         &[json!(username)],
                     )
                     .await?;
-                check_ok(&resp)?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else if resp["rows_affected"].as_u64().unwrap_or(0) == 0 {
+                } else if resp.rows_affected.unwrap_or(0) == 0 {
                     println!("no such user '{username}'");
                 } else {
                     println!("user '{username}' removed");
@@ -794,155 +747,21 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
 }
 
 // ---------------------------------------------------------------------------
-// Client: one TLS connection, login once, newline-delimited JSON RPC.
-// ---------------------------------------------------------------------------
-
-type TlsReader = tokio::io::Lines<
-    tokio::io::BufReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>,
->;
-type TlsWriter = tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
-
-struct Client {
-    reader: TlsReader,
-    writer: TlsWriter,
-    next_id: u64,
-}
-
-impl Client {
-    async fn connect(host: &str, port: u16, tls: rustls::ClientConfig) -> anyhow::Result<Self> {
-        let connector = TlsConnector::from(std::sync::Arc::new(tls));
-        let stream = tokio::net::TcpStream::connect((host, port))
-            .await
-            .with_context(|| format!("connect to {host}:{port}"))?;
-        let server_name = host
-            .to_string()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid host name '{host}'"))?;
-        let tls = connector
-            .connect(server_name, stream)
-            .await
-            .context("TLS handshake")?;
-        let (reader, writer) = tokio::io::split(tls);
-        Ok(Self {
-            reader: tokio::io::BufReader::new(reader).lines(),
-            writer,
-            next_id: 1,
-        })
-    }
-
-    async fn login(&mut self, user: &str, password: &str) -> anyhow::Result<String> {
-        let resp = self
-            .send(json!({"op": "login", "username": user, "password": password}))
-            .await?;
-        check_ok(&resp)?;
-        resp["role"]
-            .as_str()
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow::anyhow!("login response missing role"))
-    }
-
-    /// Send one request, assigning the correlation id here so callers never
-    /// hand-manage it.
-    async fn send(&mut self, mut req: Value) -> anyhow::Result<Value> {
-        let id = self.alloc_id();
-        req["id"] = json!(id);
-        self.roundtrip(id, &req).await
-    }
-
-    /// read/write with bound `?` params (never string interpolation).
-    async fn query(
-        &mut self,
-        op: &str,
-        db: &str,
-        sql: &str,
-        params: &[Value],
-    ) -> anyhow::Result<Value> {
-        let mut req = json!({"op": op, "db": db, "sql": sql});
-        if !params.is_empty() {
-            req["params"] = json!(params);
-        }
-        self.send(req).await
-    }
-
-    /// Atomic multi-statement write. `params` bind to every statement.
-    async fn batch(
-        &mut self,
-        db: &str,
-        sqls: &[String],
-        params: &[Value],
-    ) -> anyhow::Result<Value> {
-        let mut req = json!({"op": "write_batch", "db": db, "sqls": sqls});
-        if !params.is_empty() {
-            req["params"] = json!(params);
-        }
-        self.send(req).await
-    }
-
-    /// Send TLS `close_notify` and close the socket, so the server records a
-    /// clean shutdown rather than an unexpected EOF.
-    async fn close(&mut self) -> anyhow::Result<()> {
-        self.writer.shutdown().await?;
-        Ok(())
-    }
-
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    async fn roundtrip(&mut self, id: u64, req: &Value) -> anyhow::Result<Value> {
-        let mut line = serde_json::to_string(req)?;
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
-        let line = self
-            .reader
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("server closed connection"))?;
-        let resp: Value = serde_json::from_str(&line).context("invalid server response")?;
-        if resp["id"].as_u64() != Some(id) {
-            anyhow::bail!("response id mismatch (want {id})");
-        }
-        Ok(resp)
-    }
-}
-
-fn check_ok(resp: &Value) -> anyhow::Result<()> {
-    if resp["ok"].as_bool() == Some(true) {
-        return Ok(());
-    }
-    let err = resp["error"].as_str().unwrap_or("unknown error");
-    anyhow::bail!("{err}")
-}
-
-// ---------------------------------------------------------------------------
 // Output + input helpers
 // ---------------------------------------------------------------------------
 
-fn print_read(resp: &Value, as_json: bool) -> anyhow::Result<()> {
-    check_ok(resp)?;
+fn print_read(resp: &Response, as_json: bool) -> anyhow::Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(resp)?);
         return Ok(());
     }
-    let cols: Vec<String> = resp["columns"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("?").to_string()).collect())
-        .unwrap_or_default();
-    let rows = resp["rows"].as_array().cloned().unwrap_or_default();
+    let cols = resp.columns.clone().unwrap_or_default();
+    let rows = resp.rows.clone().unwrap_or_default();
     if cols.is_empty() {
         println!("(no columns)");
         return Ok(());
     }
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            r.as_array()
-                .map(|a| a.iter().map(cell_text).collect())
-                .unwrap_or_default()
-        })
-        .collect();
+    let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(cell_text).collect()).collect();
     let mut widths: Vec<usize> = cols.iter().map(|c| c.len()).collect();
     for row in &cells {
         for (i, c) in row.iter().enumerate() {
@@ -967,22 +786,18 @@ fn print_read(resp: &Value, as_json: bool) -> anyhow::Result<()> {
             .collect();
         println!("{}", line.join(" | "));
     }
-    let n = resp["row_count"].as_u64().unwrap_or(cells.len() as u64);
+    let n = resp.row_count.unwrap_or(cells.len());
     println!("({n} row{})", if n == 1 { "" } else { "s" });
     Ok(())
 }
 
-fn print_write(resp: &Value, as_json: bool) -> anyhow::Result<()> {
-    check_ok(resp)?;
+fn print_write(resp: &Response, as_json: bool) -> anyhow::Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(resp)?);
         return Ok(());
     }
-    let affected = resp["rows_affected"].as_u64().unwrap_or(0);
-    let rowid = resp
-        .get("last_insert_rowid")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let affected = resp.rows_affected.unwrap_or(0);
+    let rowid = resp.last_insert_rowid.unwrap_or(0);
     println!("OK (rows_affected={affected}, last_insert_rowid={rowid})");
     Ok(())
 }
@@ -1155,16 +970,6 @@ mod tests {
         assert!(check_fingerprint(Some(hex), fp).is_ok());
         assert!(check_fingerprint(Some(&hex.to_uppercase()), fp).is_ok());
         assert!(check_fingerprint(Some("sha256:deadbeef"), fp).is_err());
-    }
-
-    #[test]
-    fn pem_roundtrip() {
-        let der: Vec<u8> = (0..200u8).collect();
-        let pem = der_to_pem(&der);
-        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
-        assert!(pem.trim_end().ends_with("-----END CERTIFICATE-----"));
-        let parsed = PinnedCert::from_bytes(pem.as_bytes()).unwrap();
-        assert_eq!(parsed.der(), der.as_slice());
     }
 
     #[test]

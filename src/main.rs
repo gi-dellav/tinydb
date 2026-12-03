@@ -2,7 +2,6 @@ mod config;
 mod db;
 mod dbadmin;
 mod paths;
-mod proto;
 mod server;
 mod stats;
 mod tls;

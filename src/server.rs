@@ -1,6 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tinydb_proto_lib::{
+    OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST, OP_LOGIN, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH,
+    Request, Response, decode_request, encode_response,
+};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -11,7 +15,6 @@ use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry, WriteStmt};
 use crate::dbadmin::DbAdmin;
 use crate::paths::TinyPaths;
-use crate::proto::{Request, Response};
 use crate::stats::Stats;
 use crate::users::{self, Role, access_for};
 
@@ -169,26 +172,24 @@ async fn handle_connection(
         if line.trim().is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<Request>(&line) {
+        let resp = match decode_request(&line) {
             Ok(req) => dispatch(req, &mut session, state).await,
             Err(e) => Response::err(0, format!("invalid request: {e}")),
         };
-        let mut out = serde_json::to_string(&resp).unwrap();
-        out.push('\n');
-        writer.write_all(out.as_bytes()).await?;
+        writer.write_all(encode_response(&resp)?.as_bytes()).await?;
     }
 }
 
 async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> Response {
     match req.op.as_str() {
-        "login" => op_login(req, session, state).await,
-        "read" => op_read(req, session, state).await,
-        "write" => op_write(req, session, state).await,
-        "write_batch" => op_write_batch(req, session, state).await,
-        "stats" => op_stats(req, session, state).await,
-        "db_list" => op_db_list(req, session, state).await,
-        "db_create" => op_db_create(req, session, state).await,
-        "db_drop" => op_db_drop(req, session, state).await,
+        OP_LOGIN => op_login(req, session, state).await,
+        OP_READ => op_read(req, session, state).await,
+        OP_WRITE => op_write(req, session, state).await,
+        OP_WRITE_BATCH => op_write_batch(req, session, state).await,
+        OP_STATS => op_stats(req, session, state).await,
+        OP_DB_LIST => op_db_list(req, session, state).await,
+        OP_DB_CREATE => op_db_create(req, session, state).await,
+        OP_DB_DROP => op_db_drop(req, session, state).await,
         other => Response::err(
             req.id,
             format!(
