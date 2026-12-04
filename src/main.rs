@@ -49,14 +49,14 @@ async fn main() -> anyhow::Result<()> {
     let mut bootstrap: Option<String> = None;
     let mut regen_cert = false;
     let mut sync_full = true;
-    let mut max_rows: usize = 10_000;
-    let mut temp_store_memory = false;
-    let mut cache_mb: u64 = 32;
-    let mut mmap_mb: u64 = 0;
+    let mut max_rows: usize = 0;
+    let mut temp_store_memory = true;
+    let mut cache_mb: u64 = 64;
+    let mut mmap_mb: u64 = 256;
     let mut read_pool_size: usize = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4);
+        .unwrap_or(8)
+        .min(8);
     let mut slow_ms: u64 = 100;
     let mut max_conns: usize = 64;
     let mut max_line_bytes: usize = 1024 * 1024;
@@ -272,7 +272,12 @@ async fn main() -> anyhow::Result<()> {
     println!("  ready — listening on 0.0.0.0:{port}");
     println!();
     kv("root", &paths.root.display().to_string());
-    kv2("sync", config.synchronous(), "max_rows", &config.max_rows.to_string());
+    let max_rows_display = if config.max_rows == 0 {
+        "(not enabled)".to_string()
+    } else {
+        config.max_rows.to_string()
+    };
+    kv2("sync", config.synchronous(), "max_rows", &max_rows_display);
     kv2("temp_store", config.temp_store(), "cache", &format!("{}MB", config.cache_mb));
     kv2("mmap", &format!("{}MB", config.mmap_mb), "read_pool", &config.read_pool_size.to_string());
     kv2("slow_ms", &config.slow_ms.to_string(), "max_conns", &config.max_conns.to_string());

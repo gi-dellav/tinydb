@@ -7,11 +7,11 @@
 ///   loss); NORMAL skips it (fast, tiny power-loss window). Write volume here
 ///   is low, so FULL is the default.
 /// - `busy_timeout=5000`: wait instead of failing instantly on lock contention.
-/// - `temp_store=DEFAULT|MEMORY`: DEFAULT/FILE spills sort/temp tables to disk
-///   (bounded RAM on small hardware); MEMORY keeps them in RAM.
-/// - `cache_size`: negative = KiB (e.g. -32768 = 32 MiB page cache per conn).
-/// - `mmap_size`: memory-mapped I/O window (default 0: mmap off, so the page
-///   cache is the only cache and mapped pages never inflate RSS).
+/// - `temp_store=DEFAULT|MEMORY`: DEFAULT/FILE spills sort/temp tables to disk;
+///   MEMORY keeps them in RAM (default MEMORY: sorts/GROUP BY skip disk).
+/// - `cache_size`: negative = KiB (e.g. -65536 = 64 MiB page cache per conn).
+/// - `mmap_size`: memory-mapped I/O window (default 256 MiB: cache misses are
+///   faulted straight from the mapping instead of copied into the page cache).
 /// - `wal_autocheckpoint=0`: disable the per-write auto-checkpoint; the writer
 ///   thread runs a passive checkpoint when its queue goes idle instead.
 /// - `journal_size_limit`: cap WAL file size (64 MiB).
@@ -21,6 +21,7 @@
 #[derive(Debug, Clone)]
 pub struct DbConfig {
     pub sync_full: bool,
+    /// Max rows returned by one query (0 = no limit).
     pub max_rows: usize,
     pub temp_store_memory: bool,
     /// Page-cache size in MiB per connection (converted to negative KiB).
@@ -51,27 +52,27 @@ pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
 /// Parsed statements a connection keeps ready (hot SQL skips parse+plan).
-pub const STATEMENT_CACHE_CAPACITY: usize = 64;
+pub const STATEMENT_CACHE_CAPACITY: usize = 256;
 
 /// Checkpoint the WAL once it grows past this size.
 pub const WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// `min(4, cpu_count)` — more readers than this just multiply cache cost.
+/// `min(8, cpu_count)` — more readers than this just multiply cache cost.
 fn default_read_pool() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4)
+        .unwrap_or(8)
+        .min(8)
 }
 
 impl Default for DbConfig {
     fn default() -> Self {
         Self {
             sync_full: true,
-            max_rows: 10_000,
-            temp_store_memory: false,
-            cache_mb: 32,
-            mmap_mb: 0,
+            max_rows: 0,
+            temp_store_memory: true,
+            cache_mb: 64,
+            mmap_mb: 256,
             read_pool_size: default_read_pool(),
             slow_ms: 100,
             max_conns: 64,
@@ -178,7 +179,7 @@ mod tests {
         let ts: i64 = conn
             .query_row("PRAGMA temp_store", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ts, 1, "FILE by default (bounded RAM)");
+        assert_eq!(ts, 2, "MEMORY by default (in-RAM sorts)");
     }
 
     #[test]
@@ -203,16 +204,17 @@ mod tests {
     #[test]
     fn sme_defaults_take_effect() {
         let cfg = DbConfig::default();
-        assert_eq!(cfg.cache_mb, 32);
-        assert_eq!(cfg.mmap_mb, 0);
-        assert!(cfg.read_pool_size <= 4);
+        assert_eq!(cfg.cache_mb, 64);
+        assert_eq!(cfg.mmap_mb, 256);
+        assert!(cfg.read_pool_size <= 8);
+        assert_eq!(STATEMENT_CACHE_CAPACITY, 256);
         assert_eq!(cfg.write_timeout_ms, 7_500);
         assert_eq!(cfg.read_timeout_ms, 30_000);
         assert_eq!(cfg.max_result_bytes, MAX_RESULT_BYTES);
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         cfg.apply(&conn).unwrap();
         let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(cache, -32768, "32 MiB page cache in KiB");
+        assert_eq!(cache, -65536, "64 MiB page cache in KiB");
         let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         assert_eq!(fk, 1, "FK enforcement on");
         let ts: i64 = conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
@@ -232,7 +234,7 @@ mod tests {
         cfg.apply(&fconn).unwrap();
         // mmap_size only reports a value on file-backed DBs (:memory: has none).
         let mmap: i64 = fconn.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(mmap, 0, "mmap disabled by default");
+        assert_eq!(mmap, 256 * 1024 * 1024, "256 MiB mmap window by default");
         let ckpt: i64 = fconn
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
             .unwrap();
