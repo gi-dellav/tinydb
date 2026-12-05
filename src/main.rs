@@ -1,17 +1,20 @@
 mod config;
 mod db;
 mod dbadmin;
+mod file_config;
 mod paths;
 mod server;
 mod stats;
 mod tls;
 mod users;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry};
 use crate::dbadmin::DbAdmin;
+use crate::file_config::FileConfig;
 use crate::paths::TinyPaths;
 use crate::server::{ServerState, serve};
 use crate::stats::Stats;
@@ -36,160 +39,144 @@ fn kv2(l1: &str, v1: &str, l2: &str, v2: &str) {
 }
 
 fn usage() -> &'static str {
-    "usage: tinydb [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--query-timeout-ms N]"
+    "usage: tinydb [--config FILE] [--no-config] [--print-config] [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--max-result-bytes N] [--query-timeout-ms N]"
+}
+
+/// Command-line values. Each is `Option` so an absent flag leaves the
+/// `config.toml` value in place.
+#[derive(Default)]
+struct Overrides {
+    port: Option<u16>,
+    cert: Option<String>,
+    key: Option<String>,
+    sync_full: Option<bool>,
+    max_rows: Option<usize>,
+    temp_store_memory: Option<bool>,
+    cache_mb: Option<u64>,
+    mmap_mb: Option<u64>,
+    read_pool_size: Option<usize>,
+    slow_ms: Option<u64>,
+    max_conns: Option<usize>,
+    max_line_bytes: Option<usize>,
+    max_result_bytes: Option<usize>,
+    query_timeout_ms: Option<u64>,
+}
+
+impl Overrides {
+    /// Overlay the flags onto `cfg` (highest precedence).
+    fn apply_to(&self, cfg: &mut DbConfig) {
+        if let Some(v) = self.sync_full {
+            cfg.sync_full = v;
+        }
+        if let Some(v) = self.max_rows {
+            cfg.max_rows = v;
+        }
+        if let Some(v) = self.temp_store_memory {
+            cfg.temp_store_memory = v;
+        }
+        if let Some(v) = self.cache_mb {
+            cfg.cache_mb = v;
+        }
+        if let Some(v) = self.mmap_mb {
+            cfg.mmap_mb = v;
+        }
+        if let Some(v) = self.read_pool_size {
+            cfg.read_pool_size = v;
+        }
+        if let Some(v) = self.slow_ms {
+            cfg.slow_ms = v;
+        }
+        if let Some(v) = self.max_conns {
+            cfg.max_conns = v;
+        }
+        if let Some(v) = self.max_line_bytes {
+            cfg.max_line_bytes = v;
+        }
+        if let Some(v) = self.max_result_bytes {
+            cfg.max_result_bytes = v;
+        }
+        // One flag, both directions: reads and writes get the same budget.
+        if let Some(v) = self.query_timeout_ms {
+            cfg.read_timeout_ms = v;
+            cfg.write_timeout_ms = v;
+        }
+    }
+}
+
+/// Next argument, or an error naming the flag that wanted it.
+fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> anyhow::Result<String> {
+    args.next()
+        .ok_or_else(|| anyhow::anyhow!("{}\n{flag} needs a value", usage()))
+}
+
+/// Parse a flag's value, naming the flag on failure.
+fn num<T: std::str::FromStr>(flag: &str, raw: &str) -> anyhow::Result<T> {
+    raw.parse()
+        .map_err(|_| anyhow::anyhow!("invalid {flag} '{raw}'"))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     print!("{LOGO}");
 
-    let mut port: u16 = 4777;
-    let mut cert_override: Option<String> = None;
-    let mut key_override: Option<String> = None;
+    let mut o = Overrides::default();
     let mut bootstrap: Option<String> = None;
     let mut regen_cert = false;
-    let mut sync_full = true;
-    let mut max_rows: usize = 0;
-    let mut temp_store_memory = true;
-    let mut cache_mb: u64 = 64;
-    let mut mmap_mb: u64 = 256;
-    let mut read_pool_size: usize = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(8)
-        .min(8);
-    let mut slow_ms: u64 = 100;
-    let mut max_conns: usize = 64;
-    let mut max_line_bytes: usize = 1024 * 1024;
-    // `--query-timeout-ms` overrides both; otherwise reads get 30s, writes 7.5s.
-    let mut query_timeout_ms: Option<u64> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut no_config = false;
+    let mut print_config = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--port" => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("{}\n--port needs a value", usage()))?;
-                port = v.parse().map_err(|_| anyhow::anyhow!("invalid --port '{v}'"))?;
-            }
-            "--cert" => {
-                cert_override = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("{}\n--cert needs a value", usage()))?,
-                );
-            }
-            "--key" => {
-                key_override = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("{}\n--key needs a value", usage()))?,
-                );
-            }
-            "--regen-cert" => {
-                regen_cert = true;
-            }
-            "--bootstrap-admin" => {
-                bootstrap = Some(
-                    args.next().ok_or_else(|| {
-                        anyhow::anyhow!("{}\n--bootstrap-admin needs USER:PASS", usage())
-                    })?,
-                );
-            }
-            "--sync-full" => {
-                sync_full = true;
-            }
+            "--config" => config_path = Some(value(&mut args, "--config")?.into()),
+            "--no-config" => no_config = true,
+            "--print-config" => print_config = true,
+            "--port" => o.port = Some(num("--port", &value(&mut args, "--port")?)?),
+            "--cert" => o.cert = Some(value(&mut args, "--cert")?),
+            "--key" => o.key = Some(value(&mut args, "--key")?),
+            "--regen-cert" => regen_cert = true,
+            "--bootstrap-admin" => bootstrap = Some(value(&mut args, "--bootstrap-admin")?),
+            "--sync-full" => o.sync_full = Some(true),
             // WAL + NORMAL: the fsync-free commit most deployments want.
-            "--sync-normal" => {
-                sync_full = false;
-            }
-            "--max-rows" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--max-rows needs a value", usage())
-                })?;
-                max_rows = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --max-rows '{v}'"))?;
-            }
+            "--sync-normal" => o.sync_full = Some(false),
+            "--max-rows" => o.max_rows = Some(num("--max-rows", &value(&mut args, "--max-rows")?)?),
             "--temp-store" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--temp-store needs memory|file", usage())
-                })?;
-                temp_store_memory = match v.as_str() {
+                o.temp_store_memory = Some(match value(&mut args, "--temp-store")?.as_str() {
                     "memory" => true,
                     "file" => false,
                     _ => anyhow::bail!("{}\n--temp-store wants memory|file", usage()),
-                };
+                });
             }
-            "--cache-mb" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--cache-mb needs a value", usage())
-                })?;
-                cache_mb = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --cache-mb '{v}'"))?;
-                if cache_mb == 0 || cache_mb > 4096 {
-                    anyhow::bail!("--cache-mb must be 1..4096");
-                }
-            }
-            "--mmap-mb" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--mmap-mb needs a value", usage())
-                })?;
-                mmap_mb = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --mmap-mb '{v}'"))?;
-                if mmap_mb > 8192 {
-                    anyhow::bail!("--mmap-mb must be 0..8192");
-                }
-            }
+            "--cache-mb" => o.cache_mb = Some(num("--cache-mb", &value(&mut args, "--cache-mb")?)?),
+            "--mmap-mb" => o.mmap_mb = Some(num("--mmap-mb", &value(&mut args, "--mmap-mb")?)?),
             "--read-pool-size" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--read-pool-size needs a value", usage())
-                })?;
-                read_pool_size = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --read-pool-size '{v}'"))?;
-                if read_pool_size == 0 || read_pool_size > 64 {
-                    anyhow::bail!("--read-pool-size must be 1..64");
-                }
+                o.read_pool_size = Some(num(
+                    "--read-pool-size",
+                    &value(&mut args, "--read-pool-size")?,
+                )?);
             }
-            "--slow-ms" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--slow-ms needs a value", usage())
-                })?;
-                slow_ms = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --slow-ms '{v}'"))?;
-            }
+            "--slow-ms" => o.slow_ms = Some(num("--slow-ms", &value(&mut args, "--slow-ms")?)?),
             "--max-conns" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--max-conns needs a value", usage())
-                })?;
-                max_conns = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --max-conns '{v}'"))?;
-                if max_conns == 0 || max_conns > 4096 {
-                    anyhow::bail!("--max-conns must be 1..4096");
-                }
+                o.max_conns = Some(num("--max-conns", &value(&mut args, "--max-conns")?)?);
             }
             "--max-line-bytes" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--max-line-bytes needs a value", usage())
-                })?;
-                max_line_bytes = v
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid --max-line-bytes '{v}'"))?;
-                if max_line_bytes < 1024 {
-                    anyhow::bail!("--max-line-bytes must be >= 1024");
-                }
+                o.max_line_bytes = Some(num(
+                    "--max-line-bytes",
+                    &value(&mut args, "--max-line-bytes")?,
+                )?);
+            }
+            "--max-result-bytes" => {
+                o.max_result_bytes = Some(num(
+                    "--max-result-bytes",
+                    &value(&mut args, "--max-result-bytes")?,
+                )?);
             }
             "--query-timeout-ms" => {
-                let v = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("{}\n--query-timeout-ms needs a value", usage())
-                })?;
-                query_timeout_ms = Some(
-                    v.parse()
-                        .map_err(|_| anyhow::anyhow!("invalid --query-timeout-ms '{v}'"))?,
-                );
+                o.query_timeout_ms = Some(num(
+                    "--query-timeout-ms",
+                    &value(&mut args, "--query-timeout-ms")?,
+                )?);
             }
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -199,28 +186,66 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let config = Arc::new(DbConfig {
-        sync_full,
-        max_rows,
-        temp_store_memory,
-        cache_mb,
-        mmap_mb,
-        read_pool_size,
-        slow_ms,
-        max_conns,
-        max_line_bytes,
-        read_timeout_ms: query_timeout_ms.unwrap_or(30_000),
-        write_timeout_ms: query_timeout_ms.unwrap_or(7_500),
-        ..DbConfig::default()
-    });
-
     let mut paths = TinyPaths::resolve()?;
+
+    // `config.toml` sits next to `users.db`; `--config` points elsewhere,
+    // `--no-config` ignores the file entirely.
+    let explicit_config = config_path.is_some();
+    let config_file = config_path.unwrap_or_else(|| paths.root.join("config.toml"));
+    let file = if no_config {
+        None
+    } else {
+        match FileConfig::load(&config_file)? {
+            Some(file) => Some(file),
+            None if explicit_config => {
+                anyhow::bail!("{}: config file not found", config_file.display())
+            }
+            None => None,
+        }
+    };
+
+    // Layered: defaults < file < flags. Each layer is validated on its own so
+    // an error names where the bad value came from.
+    let mut config = DbConfig::default();
+    if let Some(file) = &file {
+        file.apply_to(&mut config);
+        config
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{}: {e}", config_file.display()))?;
+    }
+    o.apply_to(&mut config);
+    config
+        .validate()
+        .map_err(|e| anyhow::anyhow!("command line: {e}"))?;
+
+    // Server-level settings: file first, flags win.
+    let mut port = file.as_ref().and_then(FileConfig::port).unwrap_or(4777);
+    let mut cert_override = file.as_ref().and_then(|f| f.cert().map(str::to_string));
+    let mut key_override = file.as_ref().and_then(|f| f.key().map(str::to_string));
+    if let Some(p) = o.port {
+        port = p;
+    }
+    if let Some(c) = o.cert {
+        cert_override = Some(c);
+    }
+    if let Some(k) = o.key {
+        key_override = Some(k);
+    }
     if let Some(c) = cert_override {
         paths.cert_file = c.into();
     }
     if let Some(k) = key_override {
         paths.key_file = k.into();
     }
+
+    // `--print-config`: dump the merged settings as a starter config.toml.
+    if print_config {
+        let merged = FileConfig::from_effective(port, &paths.cert_file, &paths.key_file, &config);
+        print!("{}", merged.to_toml()?);
+        return Ok(());
+    }
+
+    let config = Arc::new(config);
     paths.ensure_dirs()?;
 
     // Init users.db (schema + pragmas).
@@ -272,6 +297,13 @@ async fn main() -> anyhow::Result<()> {
     println!("  ready — listening on 0.0.0.0:{port}");
     println!();
     kv("root", &paths.root.display().to_string());
+    kv(
+        "config",
+        &match &file {
+            Some(_) => config_file.display().to_string(),
+            None => "(defaults)".to_string(),
+        },
+    );
     let max_rows_display = if config.max_rows == 0 {
         "(not enabled)".to_string()
     } else {

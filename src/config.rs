@@ -85,6 +85,30 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
+    /// Range checks shared by `config.toml` and the command-line flags. The
+    /// caller prefixes the source (file path or "command line") on error.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.cache_mb == 0 || self.cache_mb > 4096 {
+            anyhow::bail!("cache_mb must be 1..4096");
+        }
+        if self.mmap_mb > 8192 {
+            anyhow::bail!("mmap_mb must be 0..8192");
+        }
+        if self.read_pool_size == 0 || self.read_pool_size > 64 {
+            anyhow::bail!("read_pool_size must be 1..64");
+        }
+        if self.max_conns == 0 || self.max_conns > 4096 {
+            anyhow::bail!("max_conns must be 1..4096");
+        }
+        if self.max_line_bytes < 1024 {
+            anyhow::bail!("max_line_bytes must be >= 1024");
+        }
+        if self.max_result_bytes > MAX_RESULT_BYTES {
+            anyhow::bail!("max_result_bytes must be <= {MAX_RESULT_BYTES}");
+        }
+        Ok(())
+    }
+
     pub fn synchronous(&self) -> &'static str {
         if self.sync_full {
             "FULL"
@@ -248,5 +272,71 @@ mod tests {
         // best-effort maintenance must never fail
         DbConfig::optimize(&conn);
         DbConfig::checkpoint(&conn);
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range() {
+        assert!(DbConfig::default().validate().is_ok());
+        for (name, bad) in [
+            (
+                "cache_mb",
+                DbConfig {
+                    cache_mb: 0,
+                    ..DbConfig::default()
+                },
+            ),
+            (
+                "cache_mb",
+                DbConfig {
+                    cache_mb: 4097,
+                    ..DbConfig::default()
+                },
+            ),
+            (
+                "mmap_mb",
+                DbConfig {
+                    mmap_mb: 8193,
+                    ..DbConfig::default()
+                },
+            ),
+            (
+                "read_pool_size",
+                DbConfig {
+                    read_pool_size: 0,
+                    ..DbConfig::default()
+                },
+            ),
+            (
+                "max_conns",
+                DbConfig {
+                    max_conns: 0,
+                    ..DbConfig::default()
+                },
+            ),
+            (
+                "max_line_bytes",
+                DbConfig {
+                    max_line_bytes: 1023,
+                    ..DbConfig::default()
+                },
+            ),
+            (
+                "max_result_bytes",
+                DbConfig {
+                    max_result_bytes: MAX_RESULT_BYTES + 1,
+                    ..DbConfig::default()
+                },
+            ),
+        ] {
+            let err = bad.validate().unwrap_err().to_string();
+            assert!(err.contains(name), "{err}");
+        }
+        // 0 = unlimited for both is allowed
+        let unlimited = DbConfig {
+            mmap_mb: 0,
+            max_result_bytes: 0,
+            ..DbConfig::default()
+        };
+        assert!(unlimited.validate().is_ok());
     }
 }

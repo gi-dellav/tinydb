@@ -2422,6 +2422,7 @@ dependencies = [
  "tinydb-proto-lib",
  "tokio",
  "tokio-rustls",
+ "toml",
 ]
 
 [[package]]
