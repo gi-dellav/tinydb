@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tinydb_proto_lib::{
-    OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST, OP_LOGIN, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH,
-    Request, Response, decode_request, encode_response,
+    OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
+    OP_DB_RESTORE, OP_LOGIN, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request, Response,
+    decode_request, encode_response,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -190,11 +191,24 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
         OP_DB_LIST => op_db_list(req, session, state).await,
         OP_DB_CREATE => op_db_create(req, session, state).await,
         OP_DB_DROP => op_db_drop(req, session, state).await,
+        #[cfg(feature = "backup")]
+        OP_DB_BACKUP => op_db_backup(req, session, state).await,
+        #[cfg(feature = "backup")]
+        OP_DB_BACKUPS => op_db_backups(req, session, state).await,
+        #[cfg(feature = "backup")]
+        OP_DB_BACKUP_DELETE => op_db_backup_delete(req, session, state).await,
+        #[cfg(feature = "backup")]
+        OP_DB_RESTORE => op_db_restore(req, session, state).await,
+        #[cfg(not(feature = "backup"))]
+        OP_DB_BACKUP | OP_DB_BACKUPS | OP_DB_BACKUP_DELETE | OP_DB_RESTORE => Response::err(
+            req.id,
+            "backups are not supported by this build (no `backup` feature)",
+        ),
         other => Response::err(
             req.id,
             format!(
-                "unknown op '{other}' \
-                 (want login|read|write|write_batch|stats|db_list|db_create|db_drop)"
+                "unknown op '{other}' (want login|read|write|write_batch|stats|\
+                  db_list|db_create|db_drop|db_backup|db_backups|db_backup_delete|db_restore)"
             ),
         ),
     }
@@ -426,6 +440,96 @@ async fn op_db_drop(req: Request, session: &Session, state: &ServerState) -> Res
         Ok(Ok(())) => Response::ok(id),
         Ok(Err(e)) => Response::err(id, format!("{e:#}")),
         Err(e) => Response::err(id, format!("db_drop task failed: {e}")),
+    }
+}
+
+/// Backup ops are Admin-only, like `db_create`/`db_drop` — and each one is a
+/// long filesystem job (the snapshot copies pages), so it runs off the
+/// executor. Without the `backup` feature the ops are rejected in `dispatch`.
+#[cfg(feature = "backup")]
+async fn op_db_backup(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let Some(db) = req.db else {
+        return Response::err(req.id, "db_backup requires db");
+    };
+    let admin = state.admin.clone();
+    let id = req.id;
+    match tokio::task::spawn_blocking(move || admin.backup(&db)).await {
+        Ok(Ok(info)) => {
+            let mut resp = Response::ok(id);
+            resp.backup = Some(Box::new(info));
+            resp
+        }
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_backup task failed: {e}")),
+    }
+}
+
+#[cfg(feature = "backup")]
+async fn op_db_backups(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let admin = state.admin.clone();
+    let id = req.id;
+    // No `db` lists every database's snapshots.
+    let filter = req.db;
+    match tokio::task::spawn_blocking(move || admin.backups_of(filter.as_deref())).await {
+        Ok(Ok(list)) => {
+            let mut resp = Response::ok(id);
+            resp.backups = Some(list);
+            resp
+        }
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_backups task failed: {e}")),
+    }
+}
+
+#[cfg(feature = "backup")]
+async fn op_db_backup_delete(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let Some(db) = req.db else {
+        return Response::err(req.id, "db_backup_delete requires db");
+    };
+    let Some(backup) = req.backup else {
+        return Response::err(req.id, "db_backup_delete requires backup id");
+    };
+    let admin = state.admin.clone();
+    let id = req.id;
+    match tokio::task::spawn_blocking(move || admin.delete_backup(&db, &backup)).await {
+        Ok(Ok(())) => Response::ok(id),
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_backup_delete task failed: {e}")),
+    }
+}
+
+#[cfg(feature = "backup")]
+async fn op_db_restore(req: Request, session: &Session, state: &ServerState) -> Response {
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let Some(db) = req.db else {
+        return Response::err(req.id, "db_restore requires db");
+    };
+    // Never "latest": restoring the wrong snapshot destroys data.
+    let Some(backup) = req.backup else {
+        return Response::err(req.id, "db_restore requires backup id");
+    };
+    let admin = state.admin.clone();
+    let id = req.id;
+    // Joins the DB's writer thread: must not run on the async executor.
+    match tokio::task::spawn_blocking(move || admin.restore(&db, &backup)).await {
+        Ok(Ok(undo)) => {
+            let mut resp = Response::ok(id);
+            resp.backup = undo.map(Box::new);
+            resp
+        }
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(e) => Response::err(id, format!("db_restore task failed: {e}")),
     }
 }
 

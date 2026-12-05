@@ -84,6 +84,8 @@ enum Command {
     Users(UsersArgs),
     /// Manage databases (admin only): list, create, drop.
     Db(DbArgs),
+    /// Manage server-side database snapshots (admin only).
+    Backup(BackupArgs),
     /// Manage saved servers (pinned certificate + credentials).
     Server(ServerArgs),
 }
@@ -162,6 +164,43 @@ enum DbCommand {
     /// Delete a database and all its data (irreversible).
     Drop {
         database: String,
+        /// Do not ask for confirmation (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct BackupArgs {
+    #[command(subcommand)]
+    command: BackupCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// Snapshot a database (online copy; the server keeps running).
+    Create {
+        #[arg(long)]
+        db: String,
+    },
+    /// List snapshots, newest first (all databases when --db is omitted).
+    List {
+        #[arg(long)]
+        db: Option<String>,
+    },
+    /// Delete one snapshot. Irreversible.
+    Delete {
+        #[arg(long)]
+        db: String,
+        #[arg(long)]
+        id: String,
+    },
+    /// Replace a database with a snapshot. The server keeps an undo snapshot.
+    Restore {
+        #[arg(long)]
+        db: String,
+        #[arg(long)]
+        id: String,
         /// Do not ask for confirmation (for scripts).
         #[arg(long)]
         yes: bool,
@@ -690,6 +729,58 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                 }
             }
         },
+        Command::Backup(b) => match b.command {
+            BackupCommand::Create { db } => {
+                let resp = client.db_backup(&db).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    match resp.backup {
+                        Some(info) => {
+                            println!("snapshot '{}' of '{db}' ({} bytes)", info.id, info.bytes)
+                        }
+                        None => println!("snapshot of '{db}' created"),
+                    }
+                }
+            }
+            BackupCommand::List { db } => {
+                let resp = client.db_backups(db.as_deref()).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    print_backups(&resp.backups.unwrap_or_default());
+                }
+            }
+            BackupCommand::Delete { db, id } => {
+                let resp = client.db_backup_delete(&db, &id).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!("deleted snapshot '{id}' of '{db}'");
+                }
+            }
+            BackupCommand::Restore { db, id, yes } => {
+                if !yes && !confirm_typed(&db, "replace it with the snapshot") {
+                    anyhow::bail!(
+                        "aborted: '{db}' not restored (pass --yes to restore without \
+                         confirmation)"
+                    );
+                }
+                let resp = client.db_restore(&db, &id).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!("database '{db}' restored from snapshot '{id}'");
+                    if let Some(undo) = resp.backup {
+                        println!(
+                            "undo: snapshot '{}' holds the data as it was just before \
+                             (restore it with `backup restore --db {db} --id {}`)",
+                            undo.id, undo.id
+                        );
+                    }
+                }
+            }
+        },
         Command::Users(u) => match u.command {
             UsersCommand::List => {
                 let resp = client
@@ -802,6 +893,52 @@ fn print_write(resp: &Response, as_json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn print_backups(list: &[tinydb_proto_lib::BackupInfo]) {
+    if list.is_empty() {
+        println!("no snapshots");
+        return;
+    }
+    println!(
+        "{:<24} {:<20} {:>10} {:>10}",
+        "ID", "DATABASE", "SIZE", "AGE"
+    );
+    for b in list {
+        println!(
+            "{:<24} {:<20} {:>10} {:>10}",
+            b.id,
+            b.db,
+            human_bytes(b.bytes),
+            human_age(b.created_ms)
+        );
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let n = n as f64;
+    if n < KIB {
+        format!("{n} B")
+    } else if n < KIB * KIB {
+        format!("{:.1} KiB", n / KIB)
+    } else {
+        format!("{:.1} MiB", n / (KIB * KIB))
+    }
+}
+
+fn human_age(created_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let secs = now.saturating_sub(created_ms) / 1000;
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
 fn cell_text(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_string(),
@@ -905,12 +1042,16 @@ fn print_stats(s: &Value) -> anyhow::Result<()> {
 }
 
 /// Destructive operations ask the user to retype the name. With no terminal
-/// (script, pipe) this refuses rather than deleting on a guess.
-fn confirm_drop(name: &str) -> bool {
+/// (script, pipe) this refuses rather than acting on a guess.
+fn confirm_typed(name: &str, what: &str) -> bool {
     if !std::io::stdin().is_terminal() {
         return false;
     }
-    prompt_line(&format!("type '{name}' to confirm irreversible deletion: ")) == name
+    prompt_line(&format!("type '{name}' to {what}: ")) == name
+}
+
+fn confirm_drop(name: &str) -> bool {
+    confirm_typed(name, "confirm irreversible deletion")
 }
 
 /// Prompt for a non-secret value on stderr, then read one line from stdin.
@@ -979,5 +1120,59 @@ mod tests {
             "db.lan:4777"
         );
         assert_eq!(logical_name(&None, Some(5000)), "127.0.0.1:5000");
+    }
+
+    #[test]
+    fn backup_subcommands_parse() {
+        let cli = Cli::parse_from(["tinydb-cli", "backup", "create", "--db", "shop"]);
+        let Command::Backup(b) = cli.command else {
+            panic!("expected the backup command");
+        };
+        assert!(matches!(b.command, BackupCommand::Create { ref db } if db == "shop"));
+
+        let cli = Cli::parse_from(["tinydb-cli", "backup", "list"]);
+        let Command::Backup(b) = cli.command else {
+            panic!("expected the backup command");
+        };
+        // No --db lists every database.
+        assert!(matches!(b.command, BackupCommand::List { db: None }));
+
+        let cli = Cli::parse_from([
+            "tinydb-cli",
+            "backup",
+            "restore",
+            "--db",
+            "shop",
+            "--id",
+            "b1",
+            "--yes",
+        ]);
+        let Command::Backup(b) = cli.command else {
+            panic!("expected the backup command");
+        };
+        assert!(matches!(
+            b.command,
+            BackupCommand::Restore { ref db, ref id, yes: true } if db == "shop" && id == "b1"
+        ));
+
+        // `--id` is mandatory: "restore the latest" is never offered.
+        assert!(Cli::try_parse_from(["tinydb-cli", "backup", "restore", "--db", "shop"]).is_err());
+    }
+
+    #[test]
+    fn snapshot_sizes_and_ages_are_readable() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KiB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MiB");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(human_age(now), "0s");
+        assert_eq!(human_age(now - 90_000), "1m");
+        assert_eq!(human_age(now - 7_200_000), "2h");
+        assert_eq!(human_age(now - 172_800_000), "2d");
+        // A clock skew (mtime in the future) must not panic.
+        assert_eq!(human_age(now + 60_000), "0s");
     }
 }

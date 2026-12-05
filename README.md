@@ -20,6 +20,12 @@ cache_mb = 64                  # page cache per connection, 1..4096
 mmap_mb = 256                  # mmap window per connection, 0..8192
 read_pool_size = 8             # read connections per DB, 1..64
 
+[backup]
+enabled = true                 # false disables the backup/restore ops
+keep = 10                      # snapshots kept per DB, 0 = keep all
+timeout_ms = 300000            # abort a snapshot after this long, 0 = no limit
+verify = true                  # PRAGMA quick_check before publishing
+
 [limits]
 max_rows = 0                   # max rows per response, 0 = no limit
 slow_ms = 100                  # log queries slower than this
@@ -29,3 +35,26 @@ read_timeout_ms = 30000        # 0 = no limit
 write_timeout_ms = 7500        # 0 = no limit
 max_result_bytes = 16777216    # 0 = no limit, max 16 MiB
 ```
+
+## Backups
+
+Snapshots are server-side files (`<root>/backups/<db>/<id>.db`), taken with
+SQLite's online backup API: the database keeps serving reads and writes while
+the copy runs. Each snapshot is written to a `.partial` file, checked with
+`PRAGMA quick_check`, then renamed into place, so a crash mid-copy never leaves
+a truncated snapshot behind. Built with the `backup` cargo feature (on by
+default); `--no-default-features` removes the ops entirely.
+
+```sh
+tinydb-cli backup create  --db shop          # take a snapshot
+tinydb-cli backup list                       # all databases, newest first
+tinydb-cli backup list    --db shop
+tinydb-cli backup delete  --db shop --id ID
+tinydb-cli backup restore --db shop --id ID  # asks for confirmation
+```
+
+All four are Admin-only. Restore first snapshots the current data, so a wrong
+restore is undoable (the CLI prints the undo id). Copy `<root>/backups/` off
+the machine for real disaster recovery — a snapshot on the same disk is not a
+backup. Snapshots are plain SQLite files: `#users` ones contain password
+hashes, so keep `~/.tinydb` at mode 0700.

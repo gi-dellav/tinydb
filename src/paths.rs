@@ -10,6 +10,9 @@ pub struct TinyPaths {
     pub certs_dir: PathBuf,
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
+    /// `<root>/backups/<db>/<id>.db` — only when the `backup` feature is on.
+    #[cfg(feature = "backup")]
+    pub backups_dir: PathBuf,
 }
 
 impl TinyPaths {
@@ -28,22 +31,34 @@ impl TinyPaths {
         let cert_file = certs_dir.join("cert.pem");
         let key_file = certs_dir.join("key.pem");
         Self {
-            root,
+            root: root.clone(),
             users_db,
             dbs_dir,
             certs_dir,
             cert_file,
             key_file,
+            #[cfg(feature = "backup")]
+            backups_dir: root.join("backups"),
         }
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dbs_dir)?;
         std::fs::create_dir_all(&self.certs_dir)?;
+        #[cfg(feature = "backup")]
+        std::fs::create_dir_all(&self.backups_dir)?;
         if let Some(parent) = self.users_db.parent() {
             std::fs::create_dir_all(parent)?;
         }
         Ok(())
+    }
+
+    /// Directory holding every snapshot of `db`. One subdirectory per logical
+    /// name (names cannot contain `/`, so a name is always one path component).
+    #[cfg(feature = "backup")]
+    pub fn backup_dir(&self, db: &str) -> anyhow::Result<PathBuf> {
+        validate_db_name(db)?;
+        Ok(self.backups_dir.join(db))
     }
 
     /// Map a logical db name to a filesystem path.
@@ -56,10 +71,38 @@ impl TinyPaths {
         Ok(self.dbs_dir.join(format!("{name}.db")))
     }
 
+    /// Path of one snapshot file: `backups/<db>/<id>.db`.
+    #[cfg(feature = "backup")]
+    pub fn backup_path(&self, db: &str, id: &str) -> anyhow::Result<PathBuf> {
+        validate_backup_id(id)?;
+        Ok(self.backup_dir(db)?.join(format!("{id}.db")))
+    }
+
     #[allow(dead_code)]
     pub fn is_users_alias(name: &str) -> bool {
         name == "#users"
     }
+}
+
+/// Validate a backup id (the only part of a snapshot path a client controls).
+///
+/// Rules: non-empty, max 64 chars, `[0-9A-Za-z_-]` only — so an id can never
+/// escape the per-database backups directory.
+#[cfg(feature = "backup")]
+pub fn validate_backup_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() {
+        anyhow::bail!("empty backup id");
+    }
+    if id.len() > 64 {
+        anyhow::bail!("backup id too long (max 64)");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!("invalid backup id '{id}'");
+    }
+    Ok(())
 }
 
 /// Validate a logical database name.
@@ -136,5 +179,23 @@ mod tests {
             p.db_path("#s").unwrap(),
             PathBuf::from("/tmp/x/dbs/#s.db")
         );
+    }
+
+    #[cfg(feature = "backup")]
+    #[test]
+    fn backup_paths_stay_inside_the_backups_dir() {
+        let p = TinyPaths::from_root(PathBuf::from("/tmp/x"));
+        assert_eq!(
+            p.backup_path("#users", "b1").unwrap(),
+            PathBuf::from("/tmp/x/backups/#users/b1.db")
+        );
+        assert_eq!(
+            p.backup_path("shop", "1700000000-0").unwrap(),
+            PathBuf::from("/tmp/x/backups/shop/1700000000-0.db")
+        );
+        // A client-chosen id can never point outside the backups directory.
+        for bad in ["", "..", "../../etc/passwd", "a/b", "a.b", "a b"] {
+            assert!(validate_backup_id(bad).is_err(), "{bad}");
+        }
     }
 }

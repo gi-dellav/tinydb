@@ -1,3 +1,5 @@
+#[cfg(feature = "backup")]
+mod backup;
 mod config;
 mod db;
 mod dbadmin;
@@ -11,7 +13,7 @@ mod users;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::config::DbConfig;
+use crate::config::{BackupConfig, DbConfig};
 use crate::db::{ReadPool, WriteRegistry};
 use crate::dbadmin::DbAdmin;
 use crate::file_config::FileConfig;
@@ -238,9 +240,22 @@ async fn main() -> anyhow::Result<()> {
         paths.key_file = k.into();
     }
 
+    // Snapshots are tuned only through `config.toml`: no command-line flags.
+    let mut backup_cfg = BackupConfig::default();
+    if let Some(file) = &file {
+        file.apply_to_backup(&mut backup_cfg);
+    }
+    let backup_cfg = Arc::new(backup_cfg);
+
     // `--print-config`: dump the merged settings as a starter config.toml.
     if print_config {
-        let merged = FileConfig::from_effective(port, &paths.cert_file, &paths.key_file, &config);
+        let merged = FileConfig::from_effective(
+            port,
+            &paths.cert_file,
+            &paths.key_file,
+            &config,
+            &backup_cfg,
+        );
         print!("{}", merged.to_toml()?);
         return Ok(());
     }
@@ -277,15 +292,18 @@ async fn main() -> anyhow::Result<()> {
     let stats = Arc::new(Stats::default());
     let writes = WriteRegistry::new(paths.clone(), config.clone(), stats.clone());
     let reads = ReadPool::new(paths.clone(), config.clone(), stats.clone());
+    let admin = DbAdmin::new(paths.clone(), config.clone(), writes.clone(), reads.clone());
+    // Attached even when `[backup] enabled = false`: the store then answers
+    // "disabled in config.toml" instead of pretending the build lacks support.
+    #[cfg(feature = "backup")]
+    let admin = admin.with_backups(Arc::new(backup::BackupStore::new(
+        paths.clone(),
+        backup_cfg.clone(),
+    )));
     let state = ServerState {
         writes: writes.clone(),
         reads: reads.clone(),
-        admin: Arc::new(DbAdmin::new(
-            paths.clone(),
-            config.clone(),
-            writes.clone(),
-            reads,
-        )),
+        admin: Arc::new(admin),
         paths: paths.clone(),
         stats,
         config: config.clone(),
@@ -324,6 +342,18 @@ async fn main() -> anyhow::Result<()> {
         &format!("{}ms", config.write_timeout_ms),
         "max_result",
         &format!("{}B", config.max_result_bytes),
+    );
+    #[cfg(feature = "backup")]
+    kv(
+        "backups",
+        &if backup_cfg.enabled {
+            format!(
+                "on (keep {}, verify {})",
+                backup_cfg.keep, backup_cfg.verify
+            )
+        } else {
+            "off ([backup] enabled = false)".to_string()
+        },
     );
     println!();
     kv("tls cert", &paths.cert_file.display().to_string());

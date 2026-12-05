@@ -8,8 +8,9 @@ use crate::error::ClientError;
 use anyhow::Context;
 use serde_json::Value;
 use tinydb_proto_lib::{
-    OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST, OP_LOGIN, OP_STATS, OP_WRITE_BATCH, Request, Response,
-    decode_response, encode_request,
+    OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
+    OP_DB_RESTORE, OP_LOGIN, OP_STATS, OP_WRITE_BATCH, Request, Response, decode_response,
+    encode_request,
 };
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf,
@@ -95,6 +96,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     pub async fn db_drop(&mut self, db: &str) -> Result<Response, ClientError> {
         let mut req = Request::new(OP_DB_DROP);
         req.db = Some(db.to_string());
+        self.send(req).await
+    }
+
+    /// Take a server-side snapshot of `db`.
+    pub async fn db_backup(&mut self, db: &str) -> Result<Response, ClientError> {
+        let mut req = Request::new(OP_DB_BACKUP);
+        req.db = Some(db.to_string());
+        self.send(req).await
+    }
+
+    /// List snapshots, of one database or (`None`) of all of them.
+    pub async fn db_backups(&mut self, db: Option<&str>) -> Result<Response, ClientError> {
+        let mut req = Request::new(OP_DB_BACKUPS);
+        req.db = db.map(str::to_string);
+        self.send(req).await
+    }
+
+    pub async fn db_backup_delete(
+        &mut self,
+        db: &str,
+        backup: &str,
+    ) -> Result<Response, ClientError> {
+        let mut req = Request::new(OP_DB_BACKUP_DELETE);
+        req.db = Some(db.to_string());
+        req.backup = Some(backup.to_string());
+        self.send(req).await
+    }
+
+    /// Replace `db` with snapshot `backup` (destructive).
+    pub async fn db_restore(&mut self, db: &str, backup: &str) -> Result<Response, ClientError> {
+        let mut req = Request::new(OP_DB_RESTORE);
+        req.db = Some(db.to_string());
+        req.backup = Some(backup.to_string());
         self.send(req).await
     }
 
@@ -333,5 +367,38 @@ mod tests {
         assert_eq!(seen[0].id, 1);
         assert_eq!(seen[1].op, OP_DB_DROP);
         assert_eq!(seen[1].id, 2, "ids increment per connection");
+    }
+
+    #[tokio::test]
+    async fn backup_ops_carry_db_and_backup_id() {
+        let (mut client, server) = pair(vec![
+            Response::ok(1),
+            Response::ok(2),
+            Response::ok(3),
+            Response::ok(4),
+        ]);
+        client.db_backup("shop").await.unwrap();
+        client.db_backups(Some("shop")).await.unwrap();
+        client.db_backup_delete("shop", "b1").await.unwrap();
+        client.db_restore("shop", "b1").await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].op, OP_DB_BACKUP);
+        assert_eq!(seen[0].db.as_deref(), Some("shop"));
+        assert_eq!(seen[1].op, OP_DB_BACKUPS);
+        // The id is only sent to the ops that name one snapshot.
+        assert!(seen[1].backup.is_none());
+        assert_eq!(seen[2].op, OP_DB_BACKUP_DELETE);
+        assert_eq!(seen[2].backup.as_deref(), Some("b1"));
+        assert_eq!(seen[3].op, OP_DB_RESTORE);
+        assert_eq!(seen[3].backup.as_deref(), Some("b1"));
+    }
+
+    #[tokio::test]
+    async fn listing_every_backup_omits_the_db() {
+        let (mut client, server) = pair(vec![Response::ok(1)]);
+        client.db_backups(None).await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].op, OP_DB_BACKUPS);
+        assert!(seen[0].db.is_none());
     }
 }

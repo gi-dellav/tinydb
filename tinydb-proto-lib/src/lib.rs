@@ -18,6 +18,20 @@ pub const OP_STATS: &str = "stats";
 pub const OP_DB_LIST: &str = "db_list";
 pub const OP_DB_CREATE: &str = "db_create";
 pub const OP_DB_DROP: &str = "db_drop";
+pub const OP_DB_BACKUP: &str = "db_backup";
+pub const OP_DB_BACKUPS: &str = "db_backups";
+pub const OP_DB_BACKUP_DELETE: &str = "db_backup_delete";
+pub const OP_DB_RESTORE: &str = "db_restore";
+
+/// One server-side snapshot. `id` is opaque to clients; `created_ms` is unix
+/// milliseconds so every client can render ages without a date library.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub id: String,
+    pub db: String,
+    pub bytes: u64,
+    pub created_ms: u64,
+}
 
 /// Client -> server. One JSON object per line.
 ///
@@ -44,6 +58,10 @@ pub struct Request {
     /// If `params` is also set, its values bind to *every* statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqls: Option<Vec<String>>,
+    /// Backup id for `db_backup_delete` / `db_restore` (never "latest":
+    /// restoring the wrong snapshot is destructive, so the client names one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
 }
 
 impl Request {
@@ -58,6 +76,7 @@ impl Request {
             sql: None,
             params: None,
             sqls: None,
+            backup: None,
         }
     }
 }
@@ -90,6 +109,13 @@ pub struct Response {
     /// `db_list` payload: every logical database name, sorted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub databases: Option<Vec<String>>,
+    /// `db_backup` / `db_restore` payload: the snapshot just taken. Boxed so
+    /// this struct stays cheap to pass around (every op returns one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<Box<BackupInfo>>,
+    /// `db_backups` payload: snapshots, newest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backups: Option<Vec<BackupInfo>>,
 }
 
 impl Response {
@@ -108,6 +134,8 @@ impl Response {
             stats: None,
             statements: None,
             databases: None,
+            backup: None,
+            backups: None,
         }
     }
 
@@ -181,6 +209,37 @@ mod tests {
         let resp = decode_response("{\"id\":1,\"ok\":true}").unwrap();
         assert!(resp.ok);
         assert!(resp.rows.is_none());
+    }
+
+    #[test]
+    fn backup_fields_roundtrip_and_stay_optional() {
+        let mut req = Request::new(OP_DB_RESTORE);
+        req.db = Some("shop".into());
+        req.backup = Some("1700000000-0".into());
+        let line = encode_request(&req).unwrap();
+        assert_eq!(
+            decode_request(line.trim_end()).unwrap().backup.as_deref(),
+            Some("1700000000-0")
+        );
+
+        // A frame from a client that knows nothing about backups still decodes.
+        let old = decode_request(r#"{"id":1,"op":"read","db":"shop"}"#).unwrap();
+        assert!(old.backup.is_none());
+
+        let mut resp = Response::ok(1);
+        assert_eq!(
+            encode_response(&resp).unwrap(),
+            "{\"id\":1,\"ok\":true}\n",
+            "backup fields are omitted when absent"
+        );
+        resp.backup = Some(Box::new(BackupInfo {
+            id: "b1".into(),
+            db: "shop".into(),
+            bytes: 4096,
+            created_ms: 1,
+        }));
+        let back = decode_response(encode_response(&resp).unwrap().trim_end()).unwrap();
+        assert_eq!(back.backup.unwrap().bytes, 4096);
     }
 
     #[test]

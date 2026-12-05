@@ -84,6 +84,33 @@ impl Default for DbConfig {
     }
 }
 
+/// Snapshot policy for the `backup` feature, parsed from `[backup]` in
+/// `config.toml` regardless of whether this build has the feature compiled
+/// in (one config file works for both builds).
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "backup"), allow(dead_code))]
+pub struct BackupConfig {
+    /// Refuse to take, list and restore snapshots when false.
+    pub enabled: bool,
+    /// Snapshots kept per database after a new one is taken (0 = keep all).
+    pub keep: usize,
+    /// Abort a snapshot that cannot finish within this many ms (0 = no limit).
+    pub timeout_ms: u64,
+    /// Run `PRAGMA quick_check` on a snapshot before publishing it.
+    pub verify: bool,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep: 10,
+            timeout_ms: 300_000,
+            verify: true,
+        }
+    }
+}
+
 impl DbConfig {
     /// Range checks shared by `config.toml` and the command-line flags. The
     /// caller prefixes the source (file path or "command line") on error.

@@ -2,6 +2,11 @@
 members = [".", "tinydb-cli", "tinydb-client-lib", "tinydb-mcp", "tinydb-proto-lib"]
 resolver = "2"
 
+[features]
+default = ["backup"]
+# Online SQLite snapshot/restore (`db_backup*` / `db_restore` ops).
+backup = ["rusqlite/backup"]
+
 [package]
 name = "tinydb"
 version = "0.1.0"

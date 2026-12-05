@@ -4,11 +4,16 @@ use std::time::Duration;
 
 use anyhow::Context;
 
+#[cfg(feature = "backup")]
+use crate::backup::BackupStore;
 use crate::config::DbConfig;
 use crate::db::{ReadPool, WriteRegistry};
 use crate::paths::{TinyPaths, validate_db_name};
+#[cfg(feature = "backup")]
+use tinydb_proto_lib::BackupInfo;
 
-/// Filesystem lifecycle for logical databases (list / create / drop).
+/// Filesystem lifecycle for logical databases (list / create / drop, plus
+/// snapshot/restore when the `backup` feature is on).
 ///
 /// A "database" is just `dbs/<name>.db`, so these operations must first tear
 /// down the writer thread and pooled read connections that hold open handles
@@ -19,6 +24,9 @@ pub struct DbAdmin {
     config: Arc<DbConfig>,
     writes: WriteRegistry,
     reads: ReadPool,
+    /// `None` when the crate is built without the `backup` feature.
+    #[cfg(feature = "backup")]
+    backups: Option<Arc<BackupStore>>,
     lock: Mutex<()>,
 }
 
@@ -32,10 +40,20 @@ impl DbAdmin {
         Self {
             paths,
             config,
+            #[cfg(feature = "backup")]
+            backups: None,
             writes,
             reads,
             lock: Mutex::new(()),
         }
+    }
+
+    /// Enable snapshot/restore. Without this call (or without the `backup`
+    /// feature) the server reports backups as unsupported.
+    #[cfg(feature = "backup")]
+    pub fn with_backups(mut self, backups: Arc<BackupStore>) -> Self {
+        self.backups = Some(backups);
+        self
     }
 
     /// Every logical database name, sorted. `#users` always exists.
@@ -129,12 +147,116 @@ impl DbAdmin {
     }
 }
 
-/// Delete `path` plus its `-wal`/`-shm`/`-journal` sidecars.
-fn remove_db_files(path: &Path) -> anyhow::Result<()> {
+#[cfg(feature = "backup")]
+impl DbAdmin {
+    fn backups(&self) -> anyhow::Result<&Arc<BackupStore>> {
+        self.backups.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("backups are not supported by this build (no `backup` feature)")
+        })
+    }
+
+    /// Take a snapshot of `name`. The writer keeps running: SQLite's online
+    /// backup API copies a consistent image without blocking it.
+    pub fn backup(&self, name: &str) -> anyhow::Result<BackupInfo> {
+        let _guard = self.lock.lock().unwrap();
+        validate_db_name(name)?;
+        let store = self.backups()?;
+        let path = self.paths.db_path(name)?;
+        if !path.is_file() {
+            anyhow::bail!("database '{name}' does not exist");
+        }
+        store.create(name, &path)
+    }
+
+    /// Snapshots of one database, or of every database when `name` is `None`.
+    pub fn backups_of(&self, name: Option<&str>) -> anyhow::Result<Vec<BackupInfo>> {
+        let _guard = self.lock.lock().unwrap();
+        if let Some(name) = name {
+            validate_db_name(name)?;
+        }
+        self.backups()?.list(name)
+    }
+
+    /// Delete one snapshot.
+    pub fn delete_backup(&self, name: &str, id: &str) -> anyhow::Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        validate_db_name(name)?;
+        self.backups()?.delete(name, id)
+    }
+
+    /// Replace database `name` with snapshot `id`.
+    ///
+    /// A safety snapshot of the current file is taken first (and returned, so
+    /// the client can show the undo id), then the writer thread is closed and
+    /// joined, pooled readers are evicted, and the snapshot is copied into
+    /// place atomically (temp file + rename) with the target's WAL sidecars
+    /// removed — a stale WAL would otherwise be replayed onto restored pages.
+    pub fn restore(&self, name: &str, id: &str) -> anyhow::Result<Option<BackupInfo>> {
+        let _guard = self.lock.lock().unwrap();
+        validate_db_name(name)?;
+        let store = self.backups()?;
+        let snapshot = store.snapshot_path(name, id)?;
+        let path = self.paths.db_path(name)?;
+        std::fs::create_dir_all(&self.paths.dbs_dir)?;
+
+        let mut undo = None;
+        if path.is_file() {
+            // Best-effort: a failed safety snapshot must not block the restore
+            // the operator explicitly asked for, but it must be reported.
+            match store.create(name, &path) {
+                Ok(info) => undo = Some(info),
+                Err(e) => eprintln!("warning: pre-restore snapshot of '{name}' failed: {e:#}"),
+            }
+        }
+
+        let res = (|| {
+            self.writes.close_db(name)?;
+            self.reads.evict(name);
+            let tmp = self
+                .paths
+                .dbs_dir
+                .join(format!(".{name}.db.restore-{}.tmp", std::process::id()));
+            let copied = std::fs::copy(&snapshot, &tmp)
+                .with_context(|| format!("copy {} to {}", snapshot.display(), tmp.display()))
+                .and_then(|_| {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&tmp)?;
+                    f.sync_all()?;
+                    Ok(())
+                });
+            if let Err(e) = copied {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            // Sidecars belong to the pages we are about to overwrite.
+            remove_sidecars(&path);
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("replace {}", path.display()));
+            }
+            Ok(())
+        })();
+        self.writes.clear_closing(name);
+        res.map(|()| undo)
+    }
+}
+
+/// Delete the `-wal`/`-shm`/`-journal` files belonging to `path`.
+///
+/// They describe pages of the main file, so they are stale the moment it is
+/// replaced or deleted; replaying them onto new pages would corrupt them.
+fn remove_sidecars(path: &Path) {
     let base = path.to_string_lossy().to_string();
     for suffix in ["-wal", "-shm", "-journal"] {
         let _ = std::fs::remove_file(PathBuf::from(format!("{base}{suffix}")));
     }
+}
+
+/// Delete `path` plus its `-wal`/`-shm`/`-journal` sidecars.
+fn remove_db_files(path: &Path) -> anyhow::Result<()> {
+    remove_sidecars(path);
     // A reader checked out just before eviction may still hold the file on
     // platforms where that blocks deletion; retry briefly instead of failing.
     let mut last: Option<std::io::Error> = None;
@@ -297,5 +419,155 @@ mod tests {
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "backup")]
+    mod backup {
+        use super::*;
+
+        /// `admin(root)` with a `BackupStore` attached, plus the same
+        /// `ReadPool` instance the admin evicts — a second pool would keep a
+        /// connection to the replaced file and serve stale pages.
+        fn with_backups(root: PathBuf) -> (DbAdmin, WriteRegistry, ReadPool) {
+            let paths = TinyPaths::from_root(root.clone());
+            paths.ensure_dirs().unwrap();
+            let paths = Arc::new(paths);
+            let config = Arc::new(DbConfig::default());
+            let writes = WriteRegistry::new(paths.clone(), config.clone(), Arc::default());
+            let reads = ReadPool::new(paths.clone(), config.clone(), Arc::default());
+            let store = Arc::new(crate::backup::BackupStore::new(
+                paths.clone(),
+                Arc::new(crate::config::BackupConfig::default()),
+            ));
+            let admin = DbAdmin::new(paths.clone(), config, writes.clone(), reads.clone())
+                .with_backups(store);
+            (admin, writes, reads)
+        }
+
+        async fn insert(writes: &WriteRegistry, db: &str, id: i64) {
+            writes
+                .submit(db, format!("INSERT INTO t(id) VALUES({id})"), vec![])
+                .await
+                .unwrap();
+        }
+
+        async fn count(reads: &ReadPool, db: &str) -> i64 {
+            let no_params: Vec<Value> = vec![];
+            let r = reads
+                .read(db, "SELECT COUNT(*) FROM t", &no_params)
+                .unwrap();
+            r.rows[0][0].as_i64().unwrap()
+        }
+
+        #[tokio::test]
+        async fn backup_then_restore_returns_the_old_rows() {
+            let root = temp_root("restore");
+            let (admin, writes, reads) = with_backups(root.clone());
+            admin.create("shop").unwrap();
+            writes
+                .submit(
+                    "shop",
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            insert(&writes, "shop", 1).await;
+            insert(&writes, "shop", 2).await;
+
+            let snap = admin.backup("shop").unwrap();
+            assert_eq!(snap.db, "shop");
+            assert!(snap.bytes > 0);
+
+            insert(&writes, "shop", 3).await;
+            assert_eq!(count(&reads, "shop").await, 3);
+
+            // No undo snapshot has any rows yet; restoring takes one first.
+            let undo = admin
+                .restore("shop", &snap.id)
+                .unwrap()
+                .expect("the pre-restore data must be snapshotted so a wrong restore is undoable");
+            assert_eq!(count(&reads, "shop").await, 2, "restored rows are back");
+
+            // The undo snapshot holds the 3-row state, and it lists alongside.
+            let ids: Vec<String> = admin
+                .backups_of(Some("shop"))
+                .unwrap()
+                .into_iter()
+                .map(|b| b.id)
+                .collect();
+            assert!(ids.contains(&undo.id));
+
+            // Restoring the undo snapshot puts the newer rows back.
+            admin.restore("shop", &undo.id).unwrap();
+            assert_eq!(count(&reads, "shop").await, 3);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn restore_leaves_no_stale_wal_and_keeps_writes_working() {
+            let root = temp_root("restore-wal");
+            let (admin, writes, reads) = with_backups(root.clone());
+            let paths = TinyPaths::from_root(root.clone());
+            admin.create("w").unwrap();
+            writes
+                .submit("w", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+                .await
+                .unwrap();
+            insert(&writes, "w", 1).await;
+            let snap = admin.backup("w").unwrap();
+            insert(&writes, "w", 2).await;
+
+            admin.restore("w", &snap.id).unwrap();
+            let base = paths.db_path("w").unwrap().to_string_lossy().to_string();
+            assert!(
+                !PathBuf::from(format!("{base}-wal")).exists(),
+                "stale WAL removed"
+            );
+            assert!(!PathBuf::from(format!("{base}-shm")).exists());
+
+            // The name is usable immediately: the writer reopens the file.
+            writes
+                .submit("w", "INSERT INTO t(id) VALUES(9)".into(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(count(&reads, "w").await, 2, "1 restored row + 1 new");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn restore_of_an_unknown_snapshot_leaves_the_db_intact() {
+            let root = temp_root("restore-missing");
+            let (admin, writes, reads) = with_backups(root.clone());
+            admin.create("keep").unwrap();
+            writes
+                .submit(
+                    "keep",
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            insert(&writes, "keep", 1).await;
+
+            assert!(admin.restore("keep", "nope").is_err());
+            assert_eq!(count(&reads, "keep").await, 1, "nothing was touched");
+            // The writer tombstone was cleared, so writes still work.
+            insert(&writes, "keep", 2).await;
+            assert_eq!(count(&reads, "keep").await, 2);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn backup_of_a_missing_database_is_an_error() {
+            let root = temp_root("backup-missing");
+            let (admin, _writes, _paths) = with_backups(root.clone());
+            assert!(admin.backup("ghost").is_err());
+            assert!(admin.restore("ghost", "b1").is_err());
+            assert!(admin.delete_backup("ghost", "b1").is_err());
+            // Bad ids never reach the filesystem.
+            assert!(admin.restore("ghost", "../escape").is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

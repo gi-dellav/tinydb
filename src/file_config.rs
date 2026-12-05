@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::DbConfig;
+use crate::config::{BackupConfig, DbConfig};
 
 /// `PRAGMA synchronous`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,25 @@ pub struct FileConfig {
     pub server: ServerSection,
     pub sqlite: SqliteSection,
     pub limits: LimitsSection,
+    pub backup: BackupSection,
+}
+
+/// Server-side snapshot policy (mapped onto [`BackupConfig`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupSection {
+    /// `false` disables the `db_backup*`/`db_restore` ops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Snapshots kept per database after taking a new one (0 = keep all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep: Option<usize>,
+    /// Abort a snapshot after this many ms (0 = no limit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// `PRAGMA quick_check` each snapshot before publishing it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify: Option<bool>,
 }
 
 /// Where the server listens and which certificate it serves.
@@ -156,6 +175,22 @@ impl FileConfig {
         }
     }
 
+    /// Overlay the `[backup]` section onto `cfg`.
+    pub fn apply_to_backup(&self, cfg: &mut BackupConfig) {
+        if let Some(v) = self.backup.enabled {
+            cfg.enabled = v;
+        }
+        if let Some(v) = self.backup.keep {
+            cfg.keep = v;
+        }
+        if let Some(v) = self.backup.timeout_ms {
+            cfg.timeout_ms = v;
+        }
+        if let Some(v) = self.backup.verify {
+            cfg.verify = v;
+        }
+    }
+
     pub fn port(&self) -> Option<u16> {
         self.server.port
     }
@@ -170,7 +205,13 @@ impl FileConfig {
 
     /// Snapshot of the merged settings, used by `--print-config` to emit a
     /// fully-populated starter file.
-    pub fn from_effective(port: u16, cert: &Path, key: &Path, cfg: &DbConfig) -> Self {
+    pub fn from_effective(
+        port: u16,
+        cert: &Path,
+        key: &Path,
+        cfg: &DbConfig,
+        backup: &BackupConfig,
+    ) -> Self {
         Self {
             server: ServerSection {
                 port: Some(port),
@@ -200,6 +241,12 @@ impl FileConfig {
                 read_timeout_ms: Some(cfg.read_timeout_ms),
                 write_timeout_ms: Some(cfg.write_timeout_ms),
                 max_result_bytes: Some(cfg.max_result_bytes),
+            },
+            backup: BackupSection {
+                enabled: Some(backup.enabled),
+                keep: Some(backup.keep),
+                timeout_ms: Some(backup.timeout_ms),
+                verify: Some(backup.verify),
             },
         }
     }
@@ -288,11 +335,17 @@ mod tests {
             max_rows: 500,
             ..DbConfig::default()
         };
+        let backup = BackupConfig {
+            keep: 3,
+            verify: false,
+            ..BackupConfig::default()
+        };
         let file = FileConfig::from_effective(
             4778,
             Path::new("/tmp/c.pem"),
             Path::new("/tmp/k.pem"),
             &cfg,
+            &backup,
         );
         let text = file.to_toml().unwrap();
         let back: FileConfig = toml::from_str(&text).unwrap();
@@ -305,6 +358,12 @@ mod tests {
         assert_eq!(merged.max_result_bytes, cfg.max_result_bytes);
         assert_eq!(back.port(), Some(4778));
         assert_eq!(back.key(), Some("/tmp/k.pem"));
+        // The [backup] section round-trips too.
+        let mut merged_backup = BackupConfig::default();
+        back.apply_to_backup(&mut merged_backup);
+        assert_eq!(merged_backup.keep, 3);
+        assert!(!merged_backup.verify);
+        assert!(merged_backup.enabled, "untouched keys keep the default");
         // a dumped file is a valid input file
         assert!(merged.validate().is_ok());
     }
