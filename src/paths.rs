@@ -51,9 +51,6 @@ impl TinyPaths {
         std::fs::create_dir_all(&self.certs_dir)?;
         #[cfg(feature = "backup")]
         std::fs::create_dir_all(&self.backups_dir)?;
-        if let Some(parent) = self.users_db.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         restrict(&self.root, 0o700)?;
         restrict(&self.dbs_dir, 0o700)?;
         restrict(&self.certs_dir, 0o700)?;
@@ -206,6 +203,59 @@ mod tests {
             p.db_path("#s").unwrap(),
             PathBuf::from("/tmp/x/dbs/#s.db")
         );
+    }
+
+    #[test]
+    fn resolve_honours_the_root_env_var_and_falls_back_to_home() {
+        let root = std::env::temp_dir().join(format!(
+            "tinydb-resolve-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        // SAFETY: nothing else in this binary reads TINYDB_ROOT.
+        unsafe { std::env::set_var("TINYDB_ROOT", &root) };
+        assert_eq!(TinyPaths::resolve().unwrap().root, root);
+        unsafe { std::env::remove_var("TINYDB_ROOT") };
+        // No override: the home directory's `.tinydb` is the root.
+        assert!(TinyPaths::resolve().unwrap().root.ends_with(".tinydb"));
+    }
+
+    #[test]
+    fn names_longer_than_64_chars_are_rejected() {
+        let long = "a".repeat(65);
+        assert!(validate_db_name(&long).is_err());
+        #[cfg(feature = "backup")]
+        assert!(validate_backup_id(&long).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dirs_restricts_an_existing_key_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "tinydb-keyperm-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let p = TinyPaths::from_root(root.clone());
+        std::fs::create_dir_all(&p.certs_dir).unwrap();
+        std::fs::write(&p.key_file, b"key").unwrap();
+        std::fs::set_permissions(&p.key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        p.ensure_dirs().unwrap();
+        let mode = std::fs::metadata(&p.key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the private key is owner-only");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_reports_an_unusable_path() {
+        let missing = std::env::temp_dir().join(format!(
+            "tinydb-no-such-path-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        assert!(restrict(&missing, 0o600).is_err());
     }
 
     #[cfg(unix)]

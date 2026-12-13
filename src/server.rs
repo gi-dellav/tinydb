@@ -221,21 +221,46 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
     // Argon2 verify is expensive (~50-200ms): keep it off the async executor.
     let users_db = state.paths.users_db.clone();
     let id = req.id;
-    let verified = tokio::task::spawn_blocking(move || {
+    let res = run_blocking("login", id, move || {
         users::verify_login(&users_db, &username, &password)
             .map(|role| (username, role))
+            .ok_or_else(|| anyhow::anyhow!("invalid credentials"))
     })
     .await;
-    match verified {
-        Ok(Some((username, role))) => {
-            session.username = Some(username);
-            session.role = Some(role);
-            let mut r = Response::ok(id);
-            r.role = Some(role.as_str().to_string());
-            r
-        }
-        Ok(None) => Response::err(id, "invalid credentials"),
-        Err(e) => Response::err(id, format!("login task failed: {e}")),
+    resolve(id, res, |(username, role)| {
+        session.username = Some(username);
+        session.role = Some(role);
+        let mut r = Response::ok(id);
+        r.role = Some(role.as_str().to_string());
+        r
+    })
+}
+
+/// Run blocking (SQLite, argon2, filesystem) work off the async executor. A
+/// worker that panics becomes an error response instead of killing the
+/// connection handler with a `JoinError`.
+async fn run_blocking<T: Send + 'static>(
+    what: &str,
+    id: u64,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Response> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(v) => Ok(v),
+        Err(e) => Err(Response::err(id, format!("{what} task failed: {e}"))),
+    }
+}
+
+/// Turn a blocking op's outcome into a response: a panicked worker and a
+/// failed op both answer with an error, so every op shares one tested path.
+fn resolve<T>(
+    id: u64,
+    res: Result<anyhow::Result<T>, Response>,
+    on_ok: impl FnOnce(T) -> Response,
+) -> Response {
+    match res {
+        Ok(Ok(v)) => on_ok(v),
+        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
+        Err(resp) => resp,
     }
 }
 
@@ -302,18 +327,15 @@ async fn op_read(req: Request, session: &Session, state: &ServerState) -> Respon
     // Blocking sqlite read on a blocking thread; reads never touch the write queue.
     let id = req.id;
     let reads = state.reads.clone();
-    match tokio::task::spawn_blocking(move || reads.read(&db_path, &sql, &params)).await {
-        Ok(Ok(r)) => {
-            let mut resp = Response::ok(id);
-            let row_count = r.rows.len();
-            resp.columns = Some(r.columns);
-            resp.rows = Some(r.rows);
-            resp.row_count = Some(row_count);
-            resp
-        }
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("read task failed: {e}")),
-    }
+    let res = run_blocking("read", id, move || reads.read(&db_path, &sql, &params)).await;
+    resolve(id, res, |r| {
+        let mut resp = Response::ok(id);
+        let row_count = r.rows.len();
+        resp.columns = Some(r.columns);
+        resp.rows = Some(r.rows);
+        resp.row_count = Some(row_count);
+        resp
+    })
 }
 
 async fn op_write(req: Request, session: &Session, state: &ServerState) -> Response {
@@ -398,15 +420,12 @@ async fn op_db_list(req: Request, session: &Session, state: &ServerState) -> Res
     };
     let admin = state.admin.clone();
     let id = req.id;
-    match tokio::task::spawn_blocking(move || admin.list()).await {
-        Ok(Ok(names)) => {
-            let mut resp = Response::ok(id);
-            resp.databases = Some(visible_databases(names, role));
-            resp
-        }
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_list task failed: {e}")),
-    }
+    let res = run_blocking("db_list", id, move || admin.list()).await;
+    resolve(id, res, |names| {
+        let mut resp = Response::ok(id);
+        resp.databases = Some(visible_databases(names, role));
+        resp
+    })
 }
 
 async fn op_db_create(req: Request, session: &Session, state: &ServerState) -> Response {
@@ -419,11 +438,8 @@ async fn op_db_create(req: Request, session: &Session, state: &ServerState) -> R
     let admin = state.admin.clone();
     let id = req.id;
     // A create touches the filesystem and opens a connection: blocking work.
-    match tokio::task::spawn_blocking(move || admin.create(&db)).await {
-        Ok(Ok(())) => Response::ok(id),
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_create task failed: {e}")),
-    }
+    let res = run_blocking("db_create", id, move || admin.create(&db)).await;
+    resolve(id, res, |()| Response::ok(id))
 }
 
 async fn op_db_drop(req: Request, session: &Session, state: &ServerState) -> Response {
@@ -436,11 +452,8 @@ async fn op_db_drop(req: Request, session: &Session, state: &ServerState) -> Res
     let admin = state.admin.clone();
     let id = req.id;
     // Joins the DB's writer thread: must not run on the async executor.
-    match tokio::task::spawn_blocking(move || admin.drop_db(&db)).await {
-        Ok(Ok(())) => Response::ok(id),
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_drop task failed: {e}")),
-    }
+    let res = run_blocking("db_drop", id, move || admin.drop_db(&db)).await;
+    resolve(id, res, |()| Response::ok(id))
 }
 
 /// Backup ops are Admin-only, like `db_create`/`db_drop` — and each one is a
@@ -456,15 +469,12 @@ async fn op_db_backup(req: Request, session: &Session, state: &ServerState) -> R
     };
     let admin = state.admin.clone();
     let id = req.id;
-    match tokio::task::spawn_blocking(move || admin.backup(&db)).await {
-        Ok(Ok(info)) => {
-            let mut resp = Response::ok(id);
-            resp.backup = Some(Box::new(info));
-            resp
-        }
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_backup task failed: {e}")),
-    }
+    let res = run_blocking("db_backup", id, move || admin.backup(&db)).await;
+    resolve(id, res, |info| {
+        let mut resp = Response::ok(id);
+        resp.backup = Some(Box::new(info));
+        resp
+    })
 }
 
 #[cfg(feature = "backup")]
@@ -476,15 +486,12 @@ async fn op_db_backups(req: Request, session: &Session, state: &ServerState) -> 
     let id = req.id;
     // No `db` lists every database's snapshots.
     let filter = req.db;
-    match tokio::task::spawn_blocking(move || admin.backups_of(filter.as_deref())).await {
-        Ok(Ok(list)) => {
-            let mut resp = Response::ok(id);
-            resp.backups = Some(list);
-            resp
-        }
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_backups task failed: {e}")),
-    }
+    let res = run_blocking("db_backups", id, move || admin.backups_of(filter.as_deref())).await;
+    resolve(id, res, |list| {
+        let mut resp = Response::ok(id);
+        resp.backups = Some(list);
+        resp
+    })
 }
 
 #[cfg(feature = "backup")]
@@ -500,11 +507,8 @@ async fn op_db_backup_delete(req: Request, session: &Session, state: &ServerStat
     };
     let admin = state.admin.clone();
     let id = req.id;
-    match tokio::task::spawn_blocking(move || admin.delete_backup(&db, &backup)).await {
-        Ok(Ok(())) => Response::ok(id),
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_backup_delete task failed: {e}")),
-    }
+    let res = run_blocking("db_backup_delete", id, move || admin.delete_backup(&db, &backup)).await;
+    resolve(id, res, |()| Response::ok(id))
 }
 
 #[cfg(feature = "backup")]
@@ -522,15 +526,12 @@ async fn op_db_restore(req: Request, session: &Session, state: &ServerState) -> 
     let admin = state.admin.clone();
     let id = req.id;
     // Joins the DB's writer thread: must not run on the async executor.
-    match tokio::task::spawn_blocking(move || admin.restore(&db, &backup)).await {
-        Ok(Ok(undo)) => {
-            let mut resp = Response::ok(id);
-            resp.backup = undo.map(Box::new);
-            resp
-        }
-        Ok(Err(e)) => Response::err(id, format!("{e:#}")),
-        Err(e) => Response::err(id, format!("db_restore task failed: {e}")),
-    }
+    let res = run_blocking("db_restore", id, move || admin.restore(&db, &backup)).await;
+    resolve(id, res, |undo| {
+        let mut resp = Response::ok(id);
+        resp.backup = undo.map(Box::new);
+        resp
+    })
 }
 
 #[cfg(test)]
@@ -610,6 +611,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_line_capped_frames_lines_split_over_chunks() {
+        // A tiny buffer forces `fill_buf` to hand back partial chunks, so one
+        // logical line is assembled from several reads.
+        let data: &[u8] = b"hello world\nnext\n";
+        let mut r = BufReader::with_capacity(3, data);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, 64).await.unwrap().as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            read_line_capped(&mut r, &mut buf, 64).await.unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(read_line_capped(&mut r, &mut buf, 64).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_rejects_non_utf8() {
+        let data: &[u8] = b"\xff\xfe\n";
+        let mut r = BufReader::new(data);
+        let mut buf = Vec::new();
+        let err = read_line_capped(&mut r, &mut buf, 64).await.unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_worker_becomes_an_error_response() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let res = run_blocking("read", 5, || -> anyhow::Result<()> { panic!("boom") }).await;
+        std::panic::set_hook(hook);
+        let resp = resolve(5, res, |()| Response::ok(5));
+        assert!(!resp.ok);
+        assert!(resp.error.unwrap().contains("read task failed"));
+        // The two ordinary outcomes: op error and op success.
+        let resp = resolve(5, Ok(Err(anyhow::anyhow!("nope"))), |()| Response::ok(5));
+        assert_eq!(resp.error.as_deref(), Some("nope"));
+        let resp = resolve(5, Ok(Ok(())), |()| Response::ok(5));
+        assert!(resp.ok);
+    }
+
+    #[tokio::test]
     async fn read_line_capped_enforces_limit() {
         let data: &[u8] = b"0123456789012345678901234567890\n";
         let mut r = BufReader::new(data);
@@ -617,5 +661,445 @@ mod tests {
         assert!(read_line_capped(&mut r, &mut buf, 8).await.is_err());
         // Nothing past the cap is ever buffered, so memory stays bounded.
         assert!(buf.len() <= 8, "buffered {} bytes", buf.len());
+    }
+
+    // -----------------------------------------------------------------------
+    // End to end over TLS: a real listener, a real handshake, real SQLite.
+    // -----------------------------------------------------------------------
+
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use crate::backup::BackupStore;
+    use crate::config::BackupConfig;
+    use tinydb_proto_lib::encode_request;
+    use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+    use tokio::net::TcpStream;
+    use tokio_rustls::client::TlsStream as ClientTls;
+    use tokio_rustls::TlsConnector;
+
+    struct Harness {
+        root: PathBuf,
+        paths: Arc<TinyPaths>,
+        writes: WriteRegistry,
+        addr: SocketAddr,
+        shutdown: tokio::sync::watch::Sender<bool>,
+        server: tokio::task::JoinHandle<anyhow::Result<()>>,
+        cert_pem: Vec<u8>,
+    }
+
+    impl Harness {
+        async fn start(config: DbConfig) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "tinydb-server-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let paths = TinyPaths::from_root(root.clone());
+            paths.ensure_dirs().unwrap();
+            let config = Arc::new(config);
+            users::create_user_direct(&paths.users_db, &config, "root", "pw", Role::Admin)
+                .unwrap();
+            users::create_user_direct(&paths.users_db, &config, "bob", "pw", Role::Standard)
+                .unwrap();
+            let acceptor = crate::tls::acceptor(
+                crate::tls::load_or_generate(&paths, false).unwrap(),
+            );
+            let cert_pem = std::fs::read(&paths.cert_file).unwrap();
+            let paths = Arc::new(paths);
+            let stats = Arc::new(Stats::default());
+            let writes = WriteRegistry::new(paths.clone(), config.clone(), stats.clone());
+            let reads = ReadPool::new(paths.clone(), config.clone(), stats.clone());
+            let admin = DbAdmin::new(
+                paths.clone(),
+                config.clone(),
+                writes.clone(),
+                reads.clone(),
+            )
+            .with_backups(Arc::new(BackupStore::new(
+                paths.clone(),
+                Arc::new(BackupConfig::default()),
+            )));
+            let state = ServerState {
+                paths: paths.clone(),
+                writes: writes.clone(),
+                reads,
+                stats,
+                config: config.clone(),
+                admin: Arc::new(admin),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = tokio::spawn(serve(listener, acceptor, state, shutdown_rx));
+            Self {
+                root,
+                paths,
+                writes,
+                addr,
+                shutdown,
+                server,
+                cert_pem,
+            }
+        }
+
+        /// Stop the listener and wait for every connection to drain.
+        async fn stop(self) {
+            let _ = self.shutdown.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.server)
+                .await
+                .expect("server drains within the grace period")
+                .expect("server task never panics")
+                .expect("serve exits cleanly");
+            self.writes.shutdown();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+
+        fn client_config(&self) -> Arc<rustls::ClientConfig> {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_pemfile::certs(&mut self.cert_pem.as_slice()) {
+                roots.add(cert.unwrap()).unwrap();
+            }
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        }
+
+        async fn connect(&self) -> Client {
+            let tcp = TcpStream::connect(self.addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("tinydb").unwrap();
+            let tls = TlsConnector::from(self.client_config())
+                .connect(name, tcp)
+                .await
+                .expect("TLS handshake");
+            let (reader, writer) = tokio::io::split(tls);
+            Client {
+                reader: BufReader::new(reader),
+                writer,
+                next_id: 0,
+            }
+        }
+    }
+
+    struct Client {
+        reader: BufReader<ReadHalf<ClientTls<TcpStream>>>,
+        writer: WriteHalf<ClientTls<TcpStream>>,
+        next_id: u64,
+    }
+
+    impl Client {
+        async fn send(&mut self, mut req: Request) -> Response {
+            self.next_id += 1;
+            req.id = self.next_id;
+            self.writer
+                .write_all(encode_request(&req).unwrap().as_bytes())
+                .await
+                .unwrap();
+            self.read().await
+        }
+
+        async fn read(&mut self) -> Response {
+            let mut line = String::new();
+            let n = self.reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "server closed the connection");
+            serde_json::from_str(line.trim_end()).unwrap()
+        }
+
+        /// Send a raw frame, bypassing `Request` (used for malformed input).
+        async fn send_raw(&mut self, raw: &[u8]) {
+            self.writer.write_all(raw).await.unwrap();
+        }
+    }
+
+    fn req(op: &str) -> Request {
+        Request::new(op)
+    }
+
+    fn login(name: &str, pw: &str) -> Request {
+        let mut r = req(OP_LOGIN);
+        r.username = Some(name.to_string());
+        r.password = Some(pw.to_string());
+        r
+    }
+
+    fn db_req(op: &str, db: &str) -> Request {
+        let mut r = req(op);
+        r.db = Some(db.to_string());
+        r
+    }
+
+    fn read_req(db: &str, sql: &str) -> Request {
+        let mut r = db_req(OP_READ, db);
+        r.sql = Some(sql.to_string());
+        r
+    }
+
+    fn write_req(db: &str, sql: &str) -> Request {
+        let mut r = db_req(OP_WRITE, db);
+        r.sql = Some(sql.to_string());
+        r
+    }
+
+    fn err_text(resp: &Response) -> String {
+        assert!(!resp.ok, "expected an error response, got {resp:?}");
+        resp.error.clone().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn every_op_answers_over_tls() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut c = h.connect().await;
+
+        // Unauthenticated calls are refused, including every admin gate.
+        for op in [
+            OP_STATS,
+            OP_READ,
+            OP_WRITE,
+            OP_WRITE_BATCH,
+            OP_DB_LIST,
+            OP_DB_CREATE,
+            OP_DB_DROP,
+            OP_DB_BACKUP,
+            OP_DB_BACKUPS,
+            OP_DB_BACKUP_DELETE,
+            OP_DB_RESTORE,
+        ] {
+            assert!(
+                err_text(&c.send(req(op)).await).contains("not authenticated"),
+                "{op} must be refused before login"
+            );
+        }
+
+        // Login needs both fields, and wrong credentials are just wrong.
+        let mut half = req(OP_LOGIN);
+        half.username = Some("root".to_string());
+        assert!(err_text(&c.send(half).await).contains("requires username and password"));
+        assert!(err_text(&c.send(login("root", "nope")).await).contains("invalid credentials"));
+        assert!(err_text(&c.send(login("ghost", "pw")).await).contains("invalid credentials"));
+        let ok = c.send(login("root", "pw")).await;
+        assert!(ok.ok);
+        assert_eq!(ok.role.as_deref(), Some("Admin"));
+
+        // stats
+        let stats = c.send(req(OP_STATS)).await;
+        assert!(stats.ok);
+        assert!(stats.stats.unwrap()["reads"].is_object());
+
+        // db_list / db_create / db_drop
+        let list = c.send(req(OP_DB_LIST)).await;
+        assert_eq!(list.databases.unwrap(), vec!["#users".to_string()]);
+        assert!(err_text(&c.send(req(OP_DB_CREATE)).await).contains("requires db"));
+        assert!(c.send(db_req(OP_DB_CREATE, "shop")).await.ok);
+        assert!(err_text(&c.send(db_req(OP_DB_CREATE, "shop")).await).contains("already exists"));
+        assert!(err_text(&c.send(db_req(OP_DB_CREATE, "#users")).await).contains("reserved"));
+        assert_eq!(
+            c.send(req(OP_DB_LIST)).await.databases.unwrap(),
+            vec!["#users".to_string(), "shop".to_string()]
+        );
+
+        // writes, batches and reads
+        assert!(err_text(&c.send(db_req(OP_WRITE, "shop")).await).contains("requires sql"));
+        assert!(
+            err_text(&c.send(write_req("bad/name", "CREATE TABLE t(x)")).await).contains("invalid")
+        );
+        let created = c
+            .send(write_req(
+                "shop",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            ))
+            .await;
+        assert!(created.ok);
+        let mut batch = db_req(OP_WRITE_BATCH, "shop");
+        batch.sqls = Some(vec![
+            "INSERT INTO t(v) VALUES('a')".to_string(),
+            "INSERT INTO t(v) VALUES('b')".to_string(),
+        ]);
+        let batched = c.send(batch).await;
+        assert!(batched.ok);
+        assert_eq!(batched.statements, Some(2));
+        assert!(err_text(&c.send(db_req(OP_WRITE_BATCH, "shop")).await).contains("requires sqls"));
+        let mut empty_batch = db_req(OP_WRITE_BATCH, "shop");
+        empty_batch.sqls = Some(vec![]);
+        assert!(err_text(&c.send(empty_batch).await).contains("at least one statement"));
+        assert!(err_text(&c.send(write_req("shop", "INSERT INTO nope(v) VALUES(1)")).await).contains("no such table"));
+        let mut broken_batch = db_req(OP_WRITE_BATCH, "shop");
+        broken_batch.sqls = Some(vec!["INSERT INTO nope(v) VALUES(1)".to_string()]);
+        assert!(!c.send(broken_batch).await.ok);
+
+        assert!(err_text(&c.send(db_req(OP_READ, "shop")).await).contains("requires sql"));
+        assert!(err_text(&c.send(db_req(OP_READ, "")).await).contains("missing db"));
+        assert!(err_text(&c.send(read_req("shop", "SELECT * FROM nope")).await).contains("prepare"));
+        let rows = c.send(read_req("shop", "SELECT id, v FROM t ORDER BY id")).await;
+        assert!(rows.ok);
+        assert_eq!(rows.row_count, Some(2));
+        assert_eq!(rows.columns.unwrap(), vec!["id".to_string(), "v".to_string()]);
+        assert!(err_text(&c.send(read_req("bad/name", "SELECT 1")).await).contains("invalid"));
+
+        // snapshots
+        let snap = c.send(db_req(OP_DB_BACKUP, "shop")).await;
+        assert!(snap.ok);
+        let snap_id = snap.backup.unwrap().id;
+        assert!(err_text(&c.send(req(OP_DB_BACKUP)).await).contains("requires db"));
+        assert!(err_text(&c.send(db_req(OP_DB_BACKUP, "ghost")).await).contains("does not exist"));
+        let all = c.send(req(OP_DB_BACKUPS)).await;
+        assert_eq!(all.backups.unwrap().len(), 1);
+        let only = c.send(db_req(OP_DB_BACKUPS, "shop")).await;
+        assert_eq!(only.backups.unwrap().len(), 1);
+        assert!(err_text(&c.send(db_req(OP_DB_BACKUPS, "bad/name")).await).contains("invalid"));
+
+        assert!(err_text(&c.send(req(OP_DB_BACKUP_DELETE)).await).contains("requires db"));
+        assert!(err_text(&c.send(db_req(OP_DB_BACKUP_DELETE, "shop")).await).contains("backup id"));
+        let mut bad_delete = db_req(OP_DB_BACKUP_DELETE, "shop");
+        bad_delete.backup = Some("nope".to_string());
+        assert!(err_text(&c.send(bad_delete).await).contains("no backup"));
+        let mut delete = db_req(OP_DB_BACKUP_DELETE, "shop");
+        delete.backup = Some(snap_id.clone());
+        assert!(c.send(delete).await.ok);
+
+        // restore needs a real snapshot
+        assert!(err_text(&c.send(req(OP_DB_RESTORE)).await).contains("requires db"));
+        let mut no_id = db_req(OP_DB_RESTORE, "shop");
+        assert!(err_text(&c.send(no_id.clone()).await).contains("backup id"));
+        no_id.backup = Some("nope".to_string());
+        assert!(err_text(&c.send(no_id).await).contains("no backup"));
+        let snap2 = c.send(db_req(OP_DB_BACKUP, "shop")).await;
+        let snap2 = snap2.backup.unwrap().id;
+        let mut restore = db_req(OP_DB_RESTORE, "shop");
+        restore.backup = Some(snap2);
+        let restored = c.send(restore).await;
+        assert!(restored.ok);
+        assert!(restored.backup.is_some(), "the pre-restore snapshot is returned");
+
+        // drop
+        assert!(err_text(&c.send(req(OP_DB_DROP)).await).contains("requires db"));
+        assert!(err_text(&c.send(db_req(OP_DB_DROP, "ghost")).await).contains("does not exist"));
+        assert!(c.send(db_req(OP_DB_DROP, "shop")).await.ok);
+
+        // unknown op and malformed frames stay in-protocol
+        assert!(err_text(&c.send(req("nope")).await).contains("unknown op"));
+        c.send_raw(b"this is not json\n").await;
+        assert!(err_text(&c.read().await).contains("invalid request"));
+        // A bare keepalive newline is ignored, the connection keeps working.
+        c.send_raw(b"\n").await;
+        assert!(c.send(req(OP_STATS)).await.ok);
+
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn standard_users_are_bound_by_the_access_matrix() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut admin = h.connect().await;
+        assert!(admin.send(login("root", "pw")).await.ok);
+        assert!(admin.send(db_req(OP_DB_CREATE, "~shared")).await.ok);
+        assert!(admin.send(db_req(OP_DB_CREATE, "shop")).await.ok);
+        assert!(
+            admin
+                .send(write_req("~shared", "CREATE TABLE t(id INTEGER PRIMARY KEY)"))
+                .await
+                .ok
+        );
+
+        let mut bob = h.connect().await;
+        let logged = bob.send(login("bob", "pw")).await;
+        assert_eq!(logged.role.as_deref(), Some("Standard"));
+        // Only the databases bob may open are advertised.
+        assert_eq!(
+            bob.send(req(OP_DB_LIST)).await.databases.unwrap(),
+            vec!["shop".to_string(), "~shared".to_string()]
+        );
+        // Read-only databases accept reads and refuse writes.
+        assert!(bob.send(read_req("~shared", "SELECT * FROM t")).await.ok);
+        assert!(
+            err_text(&bob.send(write_req("~shared", "INSERT INTO t DEFAULT VALUES")).await)
+                .contains("readonly")
+        );
+        let mut batch = db_req(OP_WRITE_BATCH, "~shared");
+        batch.sqls = Some(vec!["INSERT INTO t DEFAULT VALUES".to_string()]);
+        assert!(err_text(&bob.send(batch).await).contains("readonly"));
+        // `#...` names are admin-only.
+        assert!(err_text(&bob.send(read_req("#users", "SELECT 1")).await).contains("admin-only"));
+        assert!(
+            err_text(&bob.send(write_req("#users", "DELETE FROM users")).await)
+                .contains("admin-only")
+        );
+        assert!(
+            err_text(&bob.send(db_req(OP_DB_CREATE, "x")).await).contains("Admin-only")
+        );
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_cut_off_and_bad_handshakes_are_survived() {
+        let h = Harness::start(DbConfig {
+            max_line_bytes: 1024,
+            ..DbConfig::default()
+        })
+        .await;
+        let mut c = h.connect().await;
+        assert!(c.send(login("root", "pw")).await.ok);
+        // One over-long line: the connection is closed instead of buffered.
+        c.send_raw(&[b'x'; 2048]).await;
+        c.send_raw(b"\n").await;
+        let mut line = String::new();
+        // No TLS close_notify on an aborted request: a bare EOF or a reset.
+        let n = c.reader.read_line(&mut line).await.unwrap_or(0);
+        assert_eq!(n, 0, "the server closed the over-buffered connection");
+
+        // A peer that speaks nonsense instead of TLS is dropped, and the
+        // listener keeps serving.
+        let mut junk = TcpStream::connect(h.addr).await.unwrap();
+        junk.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        drop(junk);
+        // A peer that connects and says nothing holds no permit forever.
+        let silent = TcpStream::connect(h.addr).await.unwrap();
+        let mut fresh = h.connect().await;
+        assert!(fresh.send(login("root", "pw")).await.ok);
+        drop(silent);
+        fresh.send_raw(b"\n").await;
+        assert!(fresh.send(req(OP_STATS)).await.ok);
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn max_conns_refuses_extra_connections() {
+        let h = Harness::start(DbConfig {
+            max_conns: 1,
+            ..DbConfig::default()
+        })
+        .await;
+        let mut first = h.connect().await;
+        assert!(first.send(login("root", "pw")).await.ok);
+        // The permit is held for the whole connection: this one is refused.
+        let extra = TcpStream::connect(h.addr).await.unwrap();
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut buf = [0u8; 64];
+            extra.readable().await.unwrap();
+            // Closed (0 bytes), reset (error) or served (>0) — never queued.
+            extra.try_read(&mut buf).unwrap_or(0)
+        })
+        .await
+        .expect("the refused connection is closed promptly");
+        assert_eq!(seen, 0, "the extra connection is closed, not served");
+        assert!(first.send(req(OP_STATS)).await.ok);
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_an_idle_connection_and_a_bare_handshake() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut c = h.connect().await;
+        assert!(c.send(login("root", "pw")).await.ok);
+        // A second peer that opens a socket but never starts the handshake.
+        let _silent = TcpStream::connect(h.addr).await.unwrap();
+        // Give the listener a moment to accept both before shutting down.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        h.stop().await;
+        // Both connections were closed by the shutdown, not by a timeout.
+        let mut line = String::new();
+        assert_eq!(c.reader.read_line(&mut line).await.unwrap_or(0), 0);
+        let _ = h.paths;
     }
 }

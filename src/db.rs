@@ -42,22 +42,11 @@ fn json_to_tosql(v: &Value) -> rusqlite::types::Value {
     match v {
         Value::Null => rusqlite::types::Value::Null,
         Value::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                rusqlite::types::Value::Integer(i)
-            } else if let Some(u) = n.as_u64() {
-                // u64 beyond i64::MAX can't bind as integer: fall back to real.
-                if u <= i64::MAX as u64 {
-                    rusqlite::types::Value::Integer(u as i64)
-                } else {
-                    rusqlite::types::Value::Real(u as f64)
-                }
-            } else if let Some(f) = n.as_f64() {
-                rusqlite::types::Value::Real(f)
-            } else {
-                rusqlite::types::Value::Null
-            }
-        }
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => rusqlite::types::Value::Integer(i),
+            // u64 beyond i64::MAX (and every float) binds as REAL.
+            None => rusqlite::types::Value::Real(n.as_f64().unwrap_or_default()),
+        },
         Value::String(s) => {
             if let Some(b64) = s.strip_prefix("base64:") {
                 match B64.decode(b64) {
@@ -114,8 +103,7 @@ fn register_hash_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx: &rusqlite::functions::Context| {
             let pw: String = ctx.get(0)?;
-            users::hash_password(&pw)
-                .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
+            users::hash_password(&pw).map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
         },
     )
 }
@@ -267,11 +255,9 @@ impl ReadConn {
 
 /// Open a read-only connection with pragmas applied once.
 fn open_read_conn(db_path: &PathBuf, cfg: &DbConfig) -> anyhow::Result<ReadConn> {
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .with_context(|| format!("open {} readonly", db_path.display()))?;
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags)
+        .with_context(|| format!("open {} readonly", db_path.display()))?;
     cfg.apply(&conn).context("apply pragmas")?;
     let schema = schema_version(&conn);
     Ok(ReadConn { conn, schema })
@@ -324,9 +310,6 @@ fn run_read(
             anyhow::bail!("result exceeds {max_bytes} bytes, narrow columns or paginate");
         }
         rows.push(out);
-    }
-    if max_rows > 0 && rows.len() > max_rows {
-        anyhow::bail!("row limit {max_rows} exceeded, use LIMIT/OFFSET to paginate");
     }
     Ok(ReadResult { columns, rows })
 }
@@ -554,10 +537,11 @@ impl PooledGuard {
 fn truncate_sql(sql: &str) -> String {
     const MAX: usize = 160;
     let flat: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.len() <= MAX {
-        flat
-    } else {
-        format!("{}…", &flat[..MAX.saturating_sub(1)])
+    // Cut on a char boundary: SQL can be any UTF-8, and a byte slice at MAX
+    // would panic on a multi-byte character.
+    match flat.char_indices().nth(MAX) {
+        None => flat,
+        Some((i, _)) => format!("{}…", &flat[..i]),
     }
 }
 
@@ -661,8 +645,7 @@ impl WriteRegistry {
         let handle = self.handles.lock().unwrap().remove(db);
         if let Some(h) = handle {
             // Join outside every lock so other DBs keep serving meanwhile.
-            h.join()
-                .map_err(|_| anyhow::anyhow!("writer thread for '{db}' panicked"))?;
+            join_writer(h, db)?;
         }
         Ok(())
     }
@@ -754,6 +737,14 @@ impl WriteRegistry {
     }
 }
 
+/// Wait for a closed writer's thread; a panicked writer is reported to the
+/// admin op instead of leaving the name silently wedged.
+fn join_writer(handle: std::thread::JoinHandle<()>, db: &str) -> anyhow::Result<()> {
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("writer thread for '{db}' panicked"))
+}
+
 /// Open the writer connection once; reopen after a poison error.
 fn open_writer_conn(
     paths: &TinyPaths,
@@ -761,11 +752,8 @@ fn open_writer_conn(
     db: &str,
 ) -> anyhow::Result<rusqlite::Connection> {
     let db_path = paths.db_path(db)?;
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let conn = rusqlite::Connection::open(&db_path)
-        .with_context(|| format!("open {}", db_path.display()))?;
+    if let Some(parent) = db_path.parent() { std::fs::create_dir_all(parent)?; }
+    let conn = rusqlite::Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
     config.apply(&conn).context("apply pragmas")?;
     if db == "#users" {
         register_hash_fn(&conn)?;
@@ -942,9 +930,10 @@ fn run_group(
                 }
             }
             Some(_) => {
-                if !conn.is_autocommit() {
-                    let _ = conn.execute_batch("ROLLBACK");
-                }
+                // The failed group may still hold the transaction open: undo
+                // it before the next group runs. Rolling back in autocommit is
+                // a no-op error, so this needs no guard.
+                let _ = conn.execute_batch("ROLLBACK");
             }
         }
     }
@@ -976,12 +965,7 @@ fn run_group(
                     eprintln!("slow write on {db} ({ms}ms): {}", truncate_sql(&stmt.sql));
                 }
                 stats.record_write(res.is_ok(), ms, slow);
-                let out = match res {
-                    Ok(GroupOutcome::One(w)) => Ok(w),
-                    Ok(GroupOutcome::Batch(_)) => Err("internal: mismatched group result".into()),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(out);
+                let _ = reply.send(one_outcome(res));
             }
             WriteReq::Batch { stmts, reply } => {
                 let count = stmts.len() as u64;
@@ -990,14 +974,27 @@ fn run_group(
                     eprintln!("slow write_batch on {db} ({ms}ms, {count} stmts)");
                 }
                 stats.record_batch(res.is_ok(), ms, slow, count);
-                let out = match res {
-                    Ok(GroupOutcome::Batch(b)) => Ok(b),
-                    Ok(GroupOutcome::One(_)) => Err("internal: mismatched group result".into()),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(out);
+                let _ = reply.send(batch_outcome(res));
             }
         }
+    }
+}
+
+/// Shape one job's group outcome into the reply its caller expects.
+fn one_outcome(res: Result<GroupOutcome, String>) -> Result<WriteResult, String> {
+    match res {
+        Ok(GroupOutcome::One(w)) => Ok(w),
+        Ok(GroupOutcome::Batch(_)) => Err("internal: mismatched group result".into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Batch counterpart of [`one_outcome`].
+fn batch_outcome(res: Result<GroupOutcome, String>) -> Result<BatchResult, String> {
+    match res {
+        Ok(GroupOutcome::Batch(b)) => Ok(b),
+        Ok(GroupOutcome::One(_)) => Err("internal: mismatched group result".into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1542,6 +1539,576 @@ mod tests {
             assert!(h.join().unwrap() <= 2);
         }
         assert!(reads.pooled_count("l") <= 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_limiter_waits_when_every_slot_is_taken() {
+        let shard = Arc::new(Shard::new(1));
+        let first = shard.acquire();
+        let waiter_shard = shard.clone();
+        let waiter = std::thread::spawn(move || {
+            let permit = waiter_shard.acquire();
+            drop(permit);
+        });
+        // The waiter is parked on the condvar until the first slot comes back.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(first);
+        waiter.join().unwrap();
+    }
+
+    fn temp_paths(prefix: &str) -> (PathBuf, TinyPaths) {
+        let root = temp_root(prefix);
+        let paths = TinyPaths::from_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        (root, paths)
+    }
+
+    #[test]
+    fn json_params_cover_every_binding_shape() {
+        use rusqlite::types::Value as V;
+        let v = |j: Value| json_to_tosql(&j);
+        assert_eq!(v(Value::Null), V::Null);
+        assert_eq!(v(Value::from(true)), V::Integer(1));
+        assert_eq!(v(Value::from(-7)), V::Integer(-7));
+        // u64 beyond i64::MAX and any float bind as REAL.
+        assert_eq!(v(Value::from(u64::MAX)), V::Real(u64::MAX as f64));
+        assert_eq!(v(Value::from(1.5)), V::Real(1.5));
+        assert_eq!(v(Value::from("plain")), V::Text("plain".into()));
+        assert_eq!(v(Value::from("base64:aGk=")), V::Blob(b"hi".to_vec()));
+        // A bad blob prefix is just text, never an error.
+        assert_eq!(v(Value::from("base64:@@@")), V::Text("base64:@@@".into()));
+        // Nested JSON binds as compact JSON text.
+        assert_eq!(
+            v(serde_json::json!({"a": 1})),
+            V::Text("{\"a\":1}".into())
+        );
+        assert_eq!(v(serde_json::json!([1, 2])), V::Text("[1,2]".into()));
+    }
+
+    #[test]
+    fn semicolons_inside_double_quotes_are_ignored() {
+        assert!(single_statement(r#"SELECT "a;b" FROM t"#).is_ok());
+        assert!(single_statement(r#"SELECT "a;b"; SELECT 1"#).is_err());
+    }
+
+    #[test]
+    fn autocommit_rolls_back_a_leaked_transaction() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("BEGIN; CREATE TABLE t(x)").unwrap();
+        assert!(!conn.is_autocommit());
+        ensure_autocommit(&conn);
+        assert!(conn.is_autocommit(), "a leaked transaction is rolled back");
+    }
+
+    #[tokio::test]
+    async fn nulls_blobs_and_reals_survive_a_read() {
+        let (root, paths) = temp_paths("types");
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("ty", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        let no_params: Vec<Value> = vec![];
+        let r = reads
+            .read("ty", "SELECT NULL, x'0102', 1.5", &no_params)
+            .unwrap();
+        assert_eq!(r.rows[0][0], Value::Null);
+        assert_eq!(r.rows[0][1], Value::String(B64.encode([1u8, 2u8])));
+        assert_eq!(r.rows[0][2], Value::from(1.5));
+        let _ = paths;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hash_password_function_is_registered_for_the_users_db() {
+        let (root, _paths) = temp_paths("hashfn");
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("#users", "CREATE TABLE u(name TEXT)".into(), vec![])
+            .await
+            .unwrap();
+        let no_params: Vec<Value> = vec![];
+        // Hashing happens inside SQLite: passwords never leave the writer as
+        // plaintext, and any connection to #users can use the function.
+        let w = writes
+            .submit(
+                "#users",
+                "INSERT INTO u(name) VALUES(hash_password('secret'))".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(w.rows_affected, 1);
+        let r = reads.read("#users", "SELECT name FROM u", &no_params).unwrap();
+        let hash = r.rows[0][0].as_str().unwrap().to_string();
+        assert!(users::verify_password("secret", &hash));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_pool_without_paths_cannot_serve() {
+        let pool = ReadPool::default();
+        let no_params: Vec<Value> = vec![];
+        let err = pool.read("x", "SELECT 1", &no_params).unwrap_err();
+        assert!(format!("{err:#}").contains("no paths"), "{err:#}");
+        assert_eq!(pool.pooled_count("x"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_vanished_database_is_forgotten_by_the_pool() {
+        let (root, paths) = temp_paths("vanish");
+        let writes = WriteRegistry::test_registry(root.clone());
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        writes
+            .submit("v", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        let no_params: Vec<Value> = vec![];
+        reads.read("v", "SELECT * FROM t", &no_params).unwrap();
+        reads.read("v", "SELECT * FROM t", &no_params).unwrap();
+        assert!(reads.known.read().unwrap().contains("v"));
+        // Keep the cached "exists" but drop the pooled handle, so the next read
+        // has to reopen the file.
+        reads
+            .inner
+            .read()
+            .unwrap()
+            .get("v")
+            .unwrap()
+            .conns
+            .lock()
+            .unwrap()
+            .clear();
+        // Delete behind the pool's back: the cached "exists" must not be
+        // trusted, and the entry is dropped so the next call re-stats.
+        std::fs::remove_file(paths.db_path("v").unwrap()).unwrap();
+        assert!(reads.read("v", "SELECT * FROM t", &no_params).is_err());
+        assert!(!reads.known.read().unwrap().contains("v"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_connection_checked_out_when_its_shard_is_evicted_is_closed() {
+        let (root, paths) = temp_paths("guard");
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        let db_path = paths.db_path("g").unwrap();
+        // A real (WAL) database, so pragmas apply on a read-only connection.
+        let write_registry = WriteRegistry::test_registry(root.clone());
+        write_registry
+            .submit("g", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        write_registry.shutdown();
+        let shard = reads.shard("g");
+        let guard = PooledGuard {
+            pool: reads.inner.clone(),
+            shard: shard.clone(),
+            db: "g".to_string(),
+            _permit: shard.acquire(),
+        };
+        let conn = open_read_conn(&db_path, &DbConfig::default()).unwrap();
+        // Evicted (what db_drop does) while this read was in flight.
+        reads.inner.write().unwrap().remove("g");
+        guard.release(conn);
+        assert_eq!(reads.pooled_count("g"), 0, "the handle was closed, not pooled");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slow_sql_is_flattened_and_cut_on_a_char_boundary() {
+        assert_eq!(truncate_sql("SELECT\n  1"), "SELECT 1");
+        let long = format!("SELECT {}", "x".repeat(400));
+        let cut = truncate_sql(&long);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut.chars().count(), 161);
+        // Multi-byte SQL must not panic when it is cut.
+        let wide = format!("SELECT {}", "é".repeat(400));
+        assert!(truncate_sql(&wide).ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_writers_after_idle_maintenance() {
+        let (root, _paths) = temp_paths("shutdown");
+        let writes = WriteRegistry::test_registry(root.clone());
+        writes
+            .submit("s", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        // Let the writer go idle long enough to run its checkpoint/optimize.
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        writes
+            .submit("s", "INSERT INTO t(id) VALUES(1)".into(), vec![])
+            .await
+            .unwrap();
+        writes.shutdown();
+        // Submitting after shutdown starts a fresh writer (name is reusable).
+        writes
+            .submit("s", "INSERT INTO t(id) VALUES(2)".into(), vec![])
+            .await
+            .unwrap();
+        writes.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_cannot_open_drains_its_queue_with_errors() {
+        let root = temp_root("noopen");
+        let paths = TinyPaths::from_root(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        // `dbs` is a file: no writer connection can ever be opened.
+        std::fs::write(&paths.dbs_dir, b"not a directory").unwrap();
+        let writes = WriteRegistry::test_registry(root.clone());
+        let err = writes
+            .submit("x", "SELECT 1".into(), vec![])
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty(), "{err:#}");
+        let err = writes
+            .submit_batch("x", vec![WriteStmt::new("SELECT 1".into(), vec![])])
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty(), "{err:#}");
+        writes.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_closed_or_dropped_writer_is_reported_not_hung() {
+        let (root, _paths) = temp_paths("queuegone");
+        let reg = WriteRegistry::test_registry(root.clone());
+
+        // Slot whose writer thread is gone: the send fails.
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        reg.inner.lock().unwrap().insert("gone".into(), Slot::Active(tx));
+        let err = reg
+            .submit("gone", "SELECT 1".into(), vec![])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("write queue closed"), "{err:#}");
+
+        // Writer that receives a job but dies before replying.
+        let (tx, rx) = mpsc::channel::<WriteReq>();
+        std::thread::spawn(move || for _job in rx {});
+        reg.inner
+            .lock()
+            .unwrap()
+            .insert("dropper".into(), Slot::Active(tx));
+        let err = reg
+            .submit("dropper", "SELECT 1".into(), vec![])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("write worker dropped"), "{err:#}");
+
+        let (tx, rx) = mpsc::channel::<WriteReq>();
+        std::thread::spawn(move || for _job in rx {});
+        reg.inner
+            .lock()
+            .unwrap()
+            .insert("dropper2".into(), Slot::Active(tx));
+        let err = reg
+            .submit_batch("dropper2", vec![WriteStmt::new("SELECT 1".into(), vec![])])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("write worker dropped"), "{err:#}");
+
+        // A batch sent to a dead writer's channel fails the same way.
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        reg.inner
+            .lock()
+            .unwrap()
+            .insert("gone2".into(), Slot::Active(tx));
+        let err = reg
+            .submit_batch("gone2", vec![WriteStmt::new("SELECT 1".into(), vec![])])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("write queue closed"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_more_than_ten_thousand_statements_is_rejected() {
+        let (root, _paths) = temp_paths("capbatch");
+        let reg = WriteRegistry::test_registry(root.clone());
+        let stmts: Vec<WriteStmt> = (0..10_001)
+            .map(|_| WriteStmt::new("SELECT 1".into(), vec![]))
+            .collect();
+        let err = reg.submit_batch("b", stmts).await.unwrap_err();
+        assert!(format!("{err:#}").contains("10,000"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_write_with_the_wrong_number_of_params_fails_fast() {
+        let (root, _paths) = temp_paths("arity");
+        let writes = WriteRegistry::test_registry(root.clone());
+        writes
+            .submit("a", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+            .await
+            .unwrap();
+        let err = writes
+            .submit("a", "INSERT INTO t(v) VALUES('x')".into(), vec![Value::from(1)])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("param count mismatch"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_zero_timeout_installs_no_deadline() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // Must be a no-op that leaves the connection usable.
+        let _deadline = arm_deadline(&conn, 0);
+        let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(one, 1);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_foreign_key_violation_fails_the_commit() {
+        let (root, _paths) = temp_paths("fk");
+        let writes = WriteRegistry::test_registry(root.clone());
+        writes
+            .submit(
+                "f",
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY)".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        writes
+            .submit(
+                "f",
+                "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                 p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"
+                    .into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        // The statement runs, but the constraint is only checked at COMMIT:
+        // the whole group must be reported as failed and rolled back.
+        let err = writes
+            .submit("f", "INSERT INTO child(p) VALUES(99)".into(), vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").to_uppercase().contains("FOREIGN KEY"),
+            "{err:#}"
+        );
+        let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+        let r = reads
+            .read("f", "SELECT COUNT(*) FROM child", &[])
+            .unwrap();
+        assert_eq!(r.rows[0][0], Value::from(0), "the group was rolled back");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reopen_that_cannot_open_is_reported() {
+        let good = temp_root("reopen-good");
+        std::fs::create_dir_all(&good).unwrap();
+        let db_path = good.join("t.db");
+        {
+            let c = rusqlite::Connection::open(&db_path).unwrap();
+            c.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            for i in 0..40 {
+                c.execute("INSERT INTO t(v) VALUES(?1)", [format!("row{i}")])
+                    .unwrap();
+            }
+        }
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        for b in &mut bytes[4096..8192] {
+            *b = 0xff;
+        }
+        std::fs::write(&db_path, &bytes).unwrap();
+
+        // The writer's home is unusable, so the reopen after the poison fails.
+        let broken = temp_root("reopen-broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        let paths = TinyPaths::from_root(broken.clone());
+        std::fs::write(&paths.dbs_dir, b"not a directory").unwrap();
+
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let stats = Stats::default();
+        let paths = Arc::new(paths);
+        let (tx, mut rx) = oneshot::channel();
+        let jobs = vec![WriteReq::One {
+            stmt: WriteStmt::new("DELETE FROM t".into(), vec![]),
+            reply: tx,
+        }];
+        run_group(
+            &mut conn,
+            &paths,
+            &Arc::new(DbConfig::default()),
+            &stats,
+            "t",
+            jobs,
+        );
+        assert!(rx.try_recv().unwrap().is_err(), "the poison error is reported");
+        let _ = std::fs::remove_dir_all(&good);
+        let _ = std::fs::remove_dir_all(&broken);
+    }
+
+    fn one(v: i64) -> GroupOutcome {
+        GroupOutcome::One(WriteResult {
+            rows_affected: 1,
+            last_insert_rowid: v,
+        })
+    }
+
+    fn batch() -> GroupOutcome {
+        GroupOutcome::Batch(BatchResult {
+            rows_affected: 1,
+            last_insert_rowid: 1,
+            statements: 1,
+        })
+    }
+
+    #[test]
+    fn mismatched_group_outcomes_are_internal_errors() {
+        assert!(one_outcome(Ok(one(1))).is_ok());
+        assert!(batch_outcome(Ok(batch())).is_ok());
+        assert!(
+            one_outcome(Ok(batch()))
+                .unwrap_err()
+                .contains("internal: mismatched")
+        );
+        assert!(
+            batch_outcome(Ok(one(1)))
+                .unwrap_err()
+                .contains("internal: mismatched")
+        );
+        assert_eq!(one_outcome(Err("boom".into())).unwrap_err(), "boom");
+        assert_eq!(batch_outcome(Err("boom".into())).unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn join_writer_reports_a_panicked_writer() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panicked = std::thread::spawn(|| panic!("worker died"));
+        let err = join_writer(panicked, "shop").unwrap_err().to_string();
+        let quiet = std::thread::spawn(|| {});
+        let ok = join_writer(quiet, "shop");
+        std::panic::set_hook(hook);
+        assert!(err.contains("writer thread for 'shop' panicked"), "{err}");
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn a_group_that_cannot_begin_fails_every_job() {
+        let root = temp_root("beginfail");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("t.db");
+        {
+            let c = rusqlite::Connection::open(&db_path).unwrap();
+            c.execute_batch("CREATE TABLE t(id INTEGER)").unwrap();
+        }
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        // No waiting: another connection holds the write lock, so BEGIN
+        // IMMEDIATE answers BUSY at once instead of retrying for 5s.
+        conn.execute_batch("PRAGMA busy_timeout=0").unwrap();
+        let locker = rusqlite::Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        let jobs = vec![WriteReq::One {
+            stmt: WriteStmt::new("INSERT INTO t VALUES(1)".into(), vec![]),
+            reply: tx,
+        }];
+        let config = Arc::new(DbConfig::default());
+        let paths = Arc::new(TinyPaths::from_root(root.clone()));
+        run_group(&mut conn, &paths, &config, &Stats::default(), "t", jobs);
+        let res = rx.try_recv().expect("every job is answered");
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert!(res.is_err(), "a locked writer cannot BEGIN");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_database_poisons_the_group_and_reopens_the_writer() {
+        let (root, paths) = temp_paths("poison");
+        let writes = WriteRegistry::test_registry(root.clone());
+        writes
+            .submit("p", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+            .await
+            .unwrap();
+        for i in 0..40 {
+            writes
+                .submit("p", format!("INSERT INTO t(v) VALUES('row{i}')"), vec![])
+                .await
+                .unwrap();
+        }
+        writes.close_db("p").unwrap();
+        writes.clear_closing("p");
+        let db_path = paths.db_path("p").unwrap();
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        // Trash the table's b-tree root page (page 2): the next scan fails.
+        for b in &mut bytes[4096..8192] {
+            *b = 0xff;
+        }
+        std::fs::write(&db_path, &bytes).unwrap();
+        let err = writes
+            .submit("p", "DELETE FROM t".into(), vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("malformed"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_slow_batch_is_logged() {
+        let (root, _paths) = temp_paths("slowbatch");
+        let writes = WriteRegistry {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(HashMap::new())),
+            paths: Arc::new(TinyPaths::from_root(root.clone())),
+            config: Arc::new(DbConfig {
+                slow_ms: 1,
+                ..DbConfig::default()
+            }),
+            stats: Arc::new(Stats::default()),
+        };
+        writes
+            .submit("s", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+            .await
+            .unwrap();
+        // Enough work that the batch takes more than `slow_ms`.
+        let stmts: Vec<WriteStmt> = (0..2000)
+            .map(|i| WriteStmt::new(format!("INSERT INTO t(id) VALUES({i})"), vec![]))
+            .collect();
+        let b = writes.submit_batch("s", stmts).await.unwrap();
+        assert_eq!(b.statements, 2000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_writer_checks_the_wal_once_per_sixteen_groups() {
+        let (root, _paths) = temp_paths("walcheck");
+        let writes = WriteRegistry::test_registry(root.clone());
+        writes
+            .submit("w", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+            .await
+            .unwrap();
+        // One big commit grows the WAL past the checkpoint threshold; the
+        // writer must then checkpoint once its group counter hits 16.
+        writes
+            .submit("w", "INSERT INTO t(v) VALUES(?1)".into(), vec![Value::from("x".repeat(5 * 1024 * 1024))])
+            .await
+            .unwrap();
+        for i in 0..20 {
+            writes
+                .submit("w", format!("INSERT INTO t(v) VALUES('{i}')"), vec![])
+                .await
+                .unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

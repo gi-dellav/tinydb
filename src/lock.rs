@@ -112,6 +112,13 @@ mod tests {
     }
 
     #[test]
+    fn a_root_that_does_not_exist_cannot_be_locked() {
+        let root = temp_root("missing").join("absent");
+        let err = RootLock::acquire(&root).unwrap_err().to_string();
+        assert!(err.contains("open"), "{err}");
+    }
+
+    #[test]
     fn lock_file_holds_the_pid() {
         let root = temp_root("pid");
         let _lock = RootLock::acquire(&root).unwrap();

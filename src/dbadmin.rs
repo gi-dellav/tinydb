@@ -259,21 +259,18 @@ fn remove_db_files(path: &Path) -> anyhow::Result<()> {
     remove_sidecars(path);
     // A reader checked out just before eviction may still hold the file on
     // platforms where that blocks deletion; retry briefly instead of failing.
-    let mut last: Option<std::io::Error> = None;
+    let mut last = std::io::Error::other("delete retries exhausted");
     for _ in 0..5 {
         match std::fs::remove_file(path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
-                last = Some(e);
+                last = e;
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
-    match last {
-        Some(e) => anyhow::bail!("could not delete {}: {e}", path.display()),
-        None => Ok(()),
-    }
+    anyhow::bail!("could not delete {}: {last}", path.display())
 }
 
 #[cfg(test)]
@@ -421,6 +418,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn admin_without_dirs(
+        root: PathBuf,
+    ) -> (DbAdmin, WriteRegistry, ReadPool, Arc<TinyPaths>) {
+        let paths = Arc::new(TinyPaths::from_root(root));
+        let config = Arc::new(DbConfig::default());
+        let writes = WriteRegistry::new(paths.clone(), config.clone(), Arc::default());
+        let reads = ReadPool::new(paths.clone(), config.clone(), Arc::default());
+        let admin = DbAdmin::new(paths.clone(), config, writes.clone(), reads.clone());
+        (admin, writes, reads, paths)
+    }
+
+    #[test]
+    fn list_tolerates_a_missing_or_unreadable_dbs_dir() {
+        let root = temp_root("nodirs");
+        let (admin, _w, _r, paths) = admin_without_dirs(root.clone());
+        // Nothing created yet: only the users DB exists.
+        assert_eq!(admin.list().unwrap(), vec!["#users".to_string()]);
+        // `dbs` as a regular file cannot be read as a directory.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&paths.dbs_dir, b"not a directory").unwrap();
+        let err = admin.list().unwrap_err().to_string();
+        assert!(err.contains("dbs"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_skips_directories_and_undecodable_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = temp_root("dirskip");
+        let (admin, _w, _r, paths) = admin(root.clone());
+        admin.create("keep").unwrap();
+        std::fs::create_dir_all(paths.dbs_dir.join("subdir")).unwrap();
+        // A file whose name is not UTF-8 cannot be a logical database name.
+        let odd = std::ffi::OsString::from_vec(b"odd\xff.db".to_vec());
+        std::fs::write(paths.dbs_dir.join(odd), b"x").unwrap();
+        assert_eq!(
+            admin.list().unwrap(),
+            vec!["#users".to_string(), "keep".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "backup")]
+    #[test]
+    fn backups_are_refused_without_a_store() {
+        let root = temp_root("nostore");
+        let (admin, _w, _r, _p) = admin(root.clone());
+        admin.create("shop").unwrap();
+        for err in [
+            admin.backup("shop").unwrap_err().to_string(),
+            admin.backups_of(None).unwrap_err().to_string(),
+            admin.backups_of(Some("shop")).unwrap_err().to_string(),
+            admin.delete_backup("shop", "b1").unwrap_err().to_string(),
+            admin.restore("shop", "b1").unwrap_err().to_string(),
+        ] {
+            assert!(err.contains("not supported"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_and_drop_report_filesystem_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("fsperm");
+        let (admin, _w, _r, paths) = admin(root.clone());
+        admin.create("gone").unwrap();
+        let dir = std::fs::metadata(&paths.dbs_dir).unwrap();
+        let mut ro = dir.permissions();
+        ro.set_mode(0o500);
+        std::fs::set_permissions(&paths.dbs_dir, ro).unwrap();
+
+        let err = admin.create("blocked").unwrap_err().to_string();
+        assert!(err.contains("dbs"), "{err}");
+        // Deletion retries before giving up, and says so.
+        let err = admin.drop_db("gone").unwrap_err().to_string();
+        assert!(err.contains("could not delete"), "{err}");
+
+        let mut rw = std::fs::metadata(&paths.dbs_dir).unwrap().permissions();
+        rw.set_mode(0o700);
+        std::fs::set_permissions(&paths.dbs_dir, rw).unwrap();
+        admin.drop_db("gone").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_an_already_missing_database_file_is_not_an_error() {
+        let root = temp_root("missingfile");
+        let (_admin, _w, _r, paths) = admin(root.clone());
+        let missing = paths.db_path("never").unwrap();
+        remove_db_files(&missing).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(feature = "backup")]
     mod backup {
         use super::*;
@@ -555,6 +647,76 @@ mod tests {
             // The writer tombstone was cleared, so writes still work.
             insert(&writes, "keep", 2).await;
             assert_eq!(count(&reads, "keep").await, 2);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        fn set_mode(path: &std::path::Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failed_safety_snapshot_is_reported_but_does_not_block_the_restore() {
+            let root = temp_root("restore-warn");
+            let (admin, writes, reads) = with_backups(root.clone());
+            admin.create("w").unwrap();
+            writes
+                .submit("w", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+                .await
+                .unwrap();
+            insert(&writes, "w", 1).await;
+            let snap = admin.backup("w").unwrap();
+            insert(&writes, "w", 2).await;
+            // The snapshot directory cannot take the undo snapshot any more.
+            let dir = TinyPaths::from_root(root.clone()).backup_dir("w").unwrap();
+            set_mode(&dir, 0o500);
+            let res = admin.restore("w", &snap.id);
+            set_mode(&dir, 0o700);
+            assert!(res.unwrap().is_none(), "no undo snapshot could be taken");
+            assert_eq!(count(&reads, "w").await, 1, "the restore still happened");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_restore_that_cannot_copy_reports_it_and_leaves_the_db_alone() {
+            let root = temp_root("restore-copy");
+            let (admin, writes, reads) = with_backups(root.clone());
+            let paths = TinyPaths::from_root(root.clone());
+            admin.create("w").unwrap();
+            writes
+                .submit("w", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+                .await
+                .unwrap();
+            insert(&writes, "w", 1).await;
+            let snap = admin.backup("w").unwrap();
+            // Read-only dbs dir: the snapshot cannot be staged into place.
+            set_mode(&paths.dbs_dir, 0o500);
+            let err = admin.restore("w", &snap.id).unwrap_err().to_string();
+            set_mode(&paths.dbs_dir, 0o700);
+            assert!(!err.is_empty(), "{err}");
+            assert_eq!(count(&reads, "w").await, 1, "nothing was replaced");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn a_restore_that_cannot_replace_the_file_reports_it() {
+            let root = temp_root("restore-rename");
+            let (admin, writes, _reads) = with_backups(root.clone());
+            let paths = TinyPaths::from_root(root.clone());
+            admin.create("w").unwrap();
+            writes
+                .submit("w", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+                .await
+                .unwrap();
+            let snap = admin.backup("w").unwrap();
+            admin.drop_db("w").unwrap();
+            // A non-empty directory cannot be replaced by the snapshot file.
+            std::fs::create_dir_all(paths.db_path("w").unwrap().join("blocker")).unwrap();
+            let err = admin.restore("w", &snap.id).unwrap_err().to_string();
+            assert!(err.contains("replace"), "{err}");
             let _ = std::fs::remove_dir_all(&root);
         }
 

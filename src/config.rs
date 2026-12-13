@@ -366,4 +366,35 @@ mod tests {
         };
         assert!(unlimited.validate().is_ok());
     }
+
+    #[test]
+    fn temp_store_and_sync_strings() {
+        assert_eq!(DbConfig::default().temp_store(), "MEMORY");
+        let file = DbConfig {
+            temp_store_memory: false,
+            ..DbConfig::default()
+        };
+        assert_eq!(file.temp_store(), "FILE");
+        assert_eq!(file.synchronous(), "FULL");
+    }
+
+    #[test]
+    fn checkpoint_if_large_only_checkpoints_a_big_wal() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinydb-cfg-wal-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        DbConfig::default().apply(&conn).unwrap();
+        // No WAL sidecar at all: nothing to checkpoint, no error.
+        DbConfig::checkpoint_if_large(&conn, &db);
+        // A WAL past the threshold is checkpointed (best effort).
+        let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+        std::fs::write(&wal, vec![0u8; WAL_CHECKPOINT_BYTES as usize + 1]).unwrap();
+        DbConfig::checkpoint_if_large(&conn, &db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

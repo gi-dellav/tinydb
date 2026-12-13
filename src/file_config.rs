@@ -337,6 +337,116 @@ mod tests {
     }
 
     #[test]
+    fn every_key_applies() {
+        let path = temp_path("all");
+        std::fs::write(
+            &path,
+            "[server]\nport = 1\n\
+             [sqlite]\nsync = \"normal\"\ntemp_store = \"file\"\ncache_mb = 8\n\
+             mmap_mb = 16\nread_pool_size = 2\n\
+             [limits]\nmax_rows = 7\nslow_ms = 9\nmax_conns = 4\n\
+             max_line_bytes = 2048\nread_timeout_ms = 11\nwrite_timeout_ms = 12\n\
+             max_result_bytes = 4096\n\
+             [backup]\nenabled = false\nkeep = 1\ntimeout_ms = 100\nverify = false\n",
+        )
+        .unwrap();
+        let file = FileConfig::load(&path).unwrap().unwrap();
+        let mut cfg = DbConfig::default();
+        file.apply_to(&mut cfg);
+        assert_eq!(cfg.sync_full, false);
+        assert_eq!(cfg.temp_store_memory, false);
+        assert_eq!(cfg.cache_mb, 8);
+        assert_eq!(cfg.mmap_mb, 16);
+        assert_eq!(cfg.read_pool_size, 2);
+        assert_eq!(cfg.max_rows, 7);
+        assert_eq!(cfg.slow_ms, 9);
+        assert_eq!(cfg.max_conns, 4);
+        assert_eq!(cfg.max_line_bytes, 2048);
+        assert_eq!(cfg.read_timeout_ms, 11);
+        assert_eq!(cfg.write_timeout_ms, 12);
+        assert_eq!(cfg.max_result_bytes, 4096);
+        let mut backup = BackupConfig::default();
+        file.apply_to_backup(&mut backup);
+        assert!(!backup.enabled);
+        assert_eq!(backup.keep, 1);
+        assert_eq!(backup.timeout_ms, 100);
+        assert!(!backup.verify);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unreadable_file_is_an_error_naming_the_path() {
+        // A directory can be stat'ed but not read as a file.
+        let dir = temp_path("dir").parent().unwrap().to_path_buf();
+        let err = FileConfig::load(&dir).unwrap_err().to_string();
+        assert!(err.contains("tinydb-filecfg"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_file_leaves_every_default_in_place() {
+        let mut cfg = DbConfig {
+            cache_mb: 1,
+            mmap_mb: 1,
+            read_pool_size: 1,
+            max_rows: 1,
+            slow_ms: 1,
+            max_conns: 1,
+            max_line_bytes: 2048,
+            read_timeout_ms: 1,
+            write_timeout_ms: 1,
+            max_result_bytes: 1,
+            sync_full: false,
+            temp_store_memory: false,
+        };
+        FileConfig::default().apply_to(&mut cfg);
+        let untouched = DbConfig {
+            cache_mb: 1,
+            mmap_mb: 1,
+            read_pool_size: 1,
+            max_rows: 1,
+            slow_ms: 1,
+            max_conns: 1,
+            max_line_bytes: 2048,
+            read_timeout_ms: 1,
+            write_timeout_ms: 1,
+            max_result_bytes: 1,
+            sync_full: false,
+            temp_store_memory: false,
+        };
+        assert_eq!(cfg.cache_mb, untouched.cache_mb);
+        assert_eq!(cfg.sync_full, untouched.sync_full);
+        assert_eq!(cfg.temp_store_memory, untouched.temp_store_memory);
+        assert_eq!(cfg.read_pool_size, untouched.read_pool_size);
+        let mut backup = BackupConfig::default();
+        FileConfig::default().apply_to_backup(&mut backup);
+        assert!(backup.enabled);
+        assert_eq!(backup.keep, BackupConfig::default().keep);
+        assert_eq!(backup.timeout_ms, BackupConfig::default().timeout_ms);
+        assert_eq!(backup.verify, BackupConfig::default().verify);
+    }
+
+    #[test]
+    fn from_effective_emits_the_full_and_memory_spellings() {
+        let cfg = DbConfig {
+            sync_full: true,
+            temp_store_memory: true,
+            ..DbConfig::default()
+        };
+        let file = FileConfig::from_effective(
+            4777,
+            "127.0.0.1",
+            Path::new("/tmp/c.pem"),
+            Path::new("/tmp/k.pem"),
+            &cfg,
+            &BackupConfig::default(),
+        );
+        assert_eq!(file.sqlite.sync, Some(SyncMode::Full));
+        assert_eq!(file.sqlite.temp_store, Some(TempStore::Memory));
+        assert!(file.to_toml().unwrap().contains("temp_store = \"memory\""));
+    }
+
+    #[test]
     fn effective_config_round_trips() {
         let cfg = DbConfig {
             cache_mb: 128,
