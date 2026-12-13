@@ -4,8 +4,10 @@
 FROM rust:1-slim-trixie AS build
 
 # rusqlite vendors SQLite and compiles it with `cc`, so a C toolchain is needed.
+# `libdbus-sys` (pulled in by keyring's Secret Service backend) is found through
+# pkg-config and needs the dbus-1 development headers.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential \
+ && apt-get install -y --no-install-recommends build-essential pkg-config libdbus-1-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
@@ -19,7 +21,11 @@ RUN cargo install --path tinydb --locked --root /out \
 # ---- runtime --------------------------------------------------------------
 FROM debian:trixie-slim
 
-RUN groupadd --gid 10001 tinydb \
+# The binaries link libdbus dynamically for keyring (saved servers/tokens).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libdbus-1-3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 tinydb \
  && useradd --uid 10001 --gid tinydb --create-home --shell /usr/sbin/nologin tinydb \
  && install -d -o tinydb -g tinydb /data
 
