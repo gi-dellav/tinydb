@@ -17,6 +17,7 @@ use crate::db::{ReadPool, WriteRegistry, WriteStmt};
 use crate::dbadmin::DbAdmin;
 use crate::paths::TinyPaths;
 use crate::stats::Stats;
+use crate::throttle::LoginThrottle;
 use crate::users::{self, Role, access_for};
 
 #[derive(Clone)]
@@ -29,6 +30,8 @@ pub struct ServerState {
     pub config: Arc<DbConfig>,
     /// Admin-only database lifecycle (create/drop/list).
     pub admin: Arc<DbAdmin>,
+    /// Failed-login backoff, shared by every connection.
+    pub login_throttle: Arc<LoginThrottle>,
 }
 
 /// Read one `\n`-terminated line, refusing to buffer more than `max` bytes.
@@ -218,15 +221,28 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
     let (Some(username), Some(password)) = (req.username, req.password) else {
         return Response::err(req.id, "login requires username and password");
     };
+    // Throttle before the hash: a locked account must not cost an argon2 run.
+    if let Some(wait) = state.login_throttle.check(&username) {
+        return Response::err(
+            req.id,
+            format!("too many failed logins: retry in {}s", wait.as_secs().max(1)),
+        );
+    }
     // Argon2 verify is expensive (~50-200ms): keep it off the async executor.
     let users_db = state.paths.users_db.clone();
     let id = req.id;
+    let name = username.clone();
     let res = run_blocking("login", id, move || {
         users::verify_login(&users_db, &username, &password)
             .map(|role| (username, role))
             .ok_or_else(|| anyhow::anyhow!("invalid credentials"))
     })
     .await;
+    match &res {
+        // A crashed worker is not a wrong password: only a refused credential counts.
+        Ok(Err(_)) => state.login_throttle.failure(&name),
+        _ => state.login_throttle.success(&name),
+    }
     resolve(id, res, |(username, role)| {
         session.username = Some(username);
         session.role = Some(role);

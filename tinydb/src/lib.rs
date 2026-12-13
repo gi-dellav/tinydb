@@ -15,5 +15,6 @@ pub mod lock;
 pub mod paths;
 pub mod server;
 pub mod stats;
+pub mod throttle;
 pub mod tls;
 pub mod users;

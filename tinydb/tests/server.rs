@@ -4,6 +4,7 @@ use tinydb::server::{
     Session, is_clean_disconnect, read_line_capped, require_admin, resolve, run_blocking,
     visible_databases,
 };
+use tinydb::throttle::LoginThrottle;
 use tinydb::users::Role;
 use tinydb_proto_lib::{Request, Response};
 use tokio::io::BufReader;
@@ -134,6 +135,65 @@ async fn read_line_capped_enforces_limit() {
 }
 
 // -----------------------------------------------------------------------
+// Failed-login throttling
+// -----------------------------------------------------------------------
+
+#[test]
+fn throttle_allows_typos_then_backs_off_exponentially() {
+    let t = LoginThrottle::with_limits(3, std::time::Duration::from_secs(1), std::time::Duration::from_secs(60));
+    let t0 = std::time::Instant::now();
+
+    // The free attempts never block.
+    for _ in 0..3 {
+        t.failure_at("alice", t0);
+        assert_eq!(t.check_at("alice", t0), None);
+    }
+    // 4th failure: 1s. 5th: 2s. 6th: 4s — measured from the failure instant.
+    t.failure_at("alice", t0);
+    assert_eq!(t.check_at("alice", t0), Some(std::time::Duration::from_secs(1)));
+    t.failure_at("alice", t0);
+    assert_eq!(t.check_at("alice", t0), Some(std::time::Duration::from_secs(2)));
+    t.failure_at("alice", t0);
+    assert_eq!(t.check_at("alice", t0), Some(std::time::Duration::from_secs(4)));
+
+    // The wait expires on its own, and other names are unaffected.
+    assert_eq!(t.check_at("alice", t0 + std::time::Duration::from_secs(4)), None);
+    assert_eq!(t.check_at("bob", t0), None);
+}
+
+#[test]
+fn throttle_caps_the_wait_and_clears_on_success() {
+    let cap = std::time::Duration::from_secs(30);
+    // No free attempts, so every failure is measured from the first.
+    let t = LoginThrottle::with_limits(0, std::time::Duration::from_secs(1), cap);
+    let t0 = std::time::Instant::now();
+    for i in 0..40 {
+        t.failure_at("alice", t0);
+        let wait = t.check_at("alice", t0).expect("throttled");
+        assert_eq!(wait, cap.min(std::time::Duration::from_secs(1) * (1u32 << i.min(5))), "attempt {i}");
+        assert!(wait <= cap);
+    }
+    t.success("alice");
+    assert_eq!(t.check_at("alice", t0), None);
+    assert!(t.is_empty());
+}
+
+#[test]
+fn throttle_forgets_idle_names_so_it_stays_bounded() {
+    let t = LoginThrottle::with_limits(1, std::time::Duration::from_secs(1), std::time::Duration::from_secs(10));
+    let t0 = std::time::Instant::now();
+    for n in 0..100 {
+        t.failure_at(&format!("u{n}"), t0);
+    }
+    assert_eq!(t.len(), 100);
+    // Past the idle window every name is dropped...
+    t.failure_at("late", t0 + std::time::Duration::from_secs(11));
+    assert_eq!(t.len(), 1);
+    // ...including the counter, so a returning name starts clean.
+    assert_eq!(t.check_at("u0", t0 + std::time::Duration::from_secs(11)), None);
+}
+
+// -----------------------------------------------------------------------
 // End to end over TLS: a real listener, a real handshake, real SQLite.
 // -----------------------------------------------------------------------
 
@@ -151,6 +211,7 @@ mod e2e {
     use tinydb::paths::TinyPaths;
     use tinydb::server::{ServerState, serve};
     use tinydb::stats::Stats;
+    use tinydb::throttle::LoginThrottle;
     use tinydb::users;
     use tinydb_proto_lib::{
         OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
@@ -215,6 +276,7 @@ mod e2e {
                 stats,
                 config: config.clone(),
                 admin: Arc::new(admin),
+                login_throttle: Arc::new(LoginThrottle::default()),
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -572,6 +634,24 @@ mod e2e {
         .expect("the refused connection is closed promptly");
         assert_eq!(seen, 0, "the extra connection is closed, not served");
         assert!(first.send(req(OP_STATS)).await.ok);
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_bad_logins_are_throttled_then_forgiven() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut c = h.connect().await;
+        // The free attempts are ordinary rejections...
+        for _ in 0..4 {
+            assert!(err_text(&c.send(login("root", "nope")).await).contains("invalid credentials"));
+        }
+        // ...and the next call is refused before argon2 runs, right password or not.
+        let msg = err_text(&c.send(login("root", "pw")).await);
+        assert!(msg.contains("too many failed logins"), "{msg}");
+        // The wait expires on its own; a good login then clears the counter.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(c.send(login("root", "pw")).await.ok);
+        assert!(c.send(req(OP_STATS)).await.ok);
         h.stop().await;
     }
 

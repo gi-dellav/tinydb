@@ -44,6 +44,10 @@ Startup tightens permissions on the data root: `<root>`, `dbs/`, `certs/`,
 `backups/` are chmod 0700, `users.db` and `key.pem` 0600. Nothing under the
 root is readable by another account.
 
+Failed logins are throttled per username, checked before the argon2 verify: the
+first three failures are free, then the wait doubles from 1 s up to 15 min. A
+successful login clears it; the table holds at most 4096 names.
+
 One server per root: an exclusive lock on `<root>/.lock` is held for the life
 of the process (released by the kernel on exit, so a crash leaves no stale
 lock). A second instance on the same root refuses to start — it would fight
