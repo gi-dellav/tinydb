@@ -52,30 +52,94 @@ Resolve the target in the same order as `tinydb-cli`:
 
 Nothing is ever prompted for: stdin is the protocol and there is no TTY.
 
+### Tokens instead of a password
+
+A client config file holding `TINYDB_PASS` is the one weak spot of the setup
+above, so `--auth token` replaces it: the client holds an opaque token, and the
+password stays in the OS keyring (or the `0600` `client.toml`).
+
+```sh
+umask 077
+printf '{"tokens": {"%s": "prod"}}\n' "$(openssl rand -hex 32)" > ~/.tinydb/tokens.json
+```
+
+```json
+{
+  "mcpServers": {
+    "tinydb": {
+      "command": "/usr/local/bin/tinydb-mcp",
+      "args": [
+        "--auth", "token",
+        "--token-file", "/home/me/.tinydb/tokens.json",
+        "--token", "<the same random string>"
+      ]
+    }
+  }
+}
+```
+
+A token names a whole saved server — host, port, pinned certificate, user and
+password — so `--server`, `--user`, `--password` and `--trust-cert` are not
+needed. `TINYDB_TOKEN` and `TINYDB_AUTH=token` work too. The file must be `0600`
+(anything else is refused); revoke a client by deleting its line.
+
 ## Several users: `--http`
 
 A stdio server *is* one client, so per-user authentication needs the streamable
-HTTP transport. One process then serves every user: each request carries
+HTTP transport. One process then serves every user, and `--auth` picks what the
+`Authorization` header carries:
 
-```
-Authorization: Bearer USER:PASSWORD
-```
+| `--auth` | Header | Where the password lives |
+|---|---|---|
+| `password` (default) | `Bearer USER:PASSWORD` | on the wire, in the header |
+| `token` | `Bearer <token>` | in the OS keyring, named by the token file |
 
-and gets its own tinydb session, role and limits. Sessions are cached per
-`(user, password)` and reopened after a connection failure; the failed operation
-is never retried (a write whose reply was lost may have committed).
+Either way each request gets its own tinydb session, role and limits. Sessions
+are cached per identity and reopened after a connection failure; the failed
+operation is never retried (a write whose reply was lost may have committed).
 
 ```sh
 cargo build -p tinydb-mcp --features http
+
+# passwords per request, stateless
 tinydb-mcp --http 127.0.0.1:8765 --host 127.0.0.1:4777 --trust-cert ~/.tinydb/certs/cert.pem
+
+# tokens per request: unknown or missing ones are a 401 with WWW-Authenticate,
+# not a tool result that merely says "no credentials"
+tinydb-mcp --auth token --token-file ~/.tinydb/tokens.json \
+           --http 127.0.0.1:8765 --host 127.0.0.1:4777 --trust-cert ~/.tinydb/certs/cert.pem
 ```
 
 `POST http://127.0.0.1:8765/mcp`. The transport is stateless (no
 `Mcp-Session-Id`), so it sits behind any load balancer or reverse proxy.
 
+In token mode over HTTP the *target* is still per process: tokens pick the
+identity, not the tinydb address, so `--host`/`--port`/`--trust-cert` (or
+`--server`) still name the one server this process talks to.
+
 The `http` feature pulls in `axum` + `http`; the default build has no HTTP
-dependencies. Put TLS in front of it (the header carries the password): bind to
-loopback, or terminate TLS in a proxy.
+dependencies.
+
+## Reaching it from the Internet
+
+The `Authorization` header is a credential, so over the Internet **TLS goes in
+front**: bind loopback and let nginx/caddy/your ingress terminate TLS. Then say
+which name clients use:
+
+```sh
+tinydb-mcp --http 127.0.0.1:8765 --public-url https://mcp.example.com \
+           --auth token --token-file /etc/tinydb-mcp/tokens.json \
+           --host db.internal:4777 --trust-cert /etc/tinydb-mcp/db.pem
+```
+
+`--public-url` makes that one `Host` the only accepted one (and its origin the
+only accepted browser `Origin`), which is what stops DNS-rebinding against the
+endpoint; the 401 challenge names it too. Without `--public-url` only loopback
+`Host` headers are accepted, and binding a non-loopback address is refused
+outright — exposure is opt-in, never accidental.
+
+Request bodies are capped at 4 MiB. Credentials are never logged: `Identity`'s
+`Debug`, the startup banner and `server_status` all redact them.
 
 ## Safety
 

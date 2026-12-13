@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod config;
 pub mod format;
 pub mod session;
@@ -33,7 +34,7 @@ pub async fn run(config: Config, transport: Transport) -> anyhow::Result<()> {
         Transport::Http(addr) => {
             #[cfg(feature = "http")]
             {
-                http_transport::serve(&addr, server).await
+                http_transport::serve(&addr, server, &config).await
             }
             #[cfg(not(feature = "http"))]
             {
@@ -91,6 +92,8 @@ mod tests {
                 read_timeout: Duration::from_secs(1),
                 write_timeout: Duration::from_secs(1),
             },
+            auth: crate::auth::Auth::Password,
+            public_url: None,
         }
     }
 

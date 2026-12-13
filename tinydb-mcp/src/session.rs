@@ -23,10 +23,21 @@ use crate::config::Target;
 /// The stream [`RawClient::connect`] produces.
 pub type NetClient = RawClient<tinydb_client_lib::Stream>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Identity {
     pub user: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for Identity {
+    /// The password never reaches a log, however this struct is printed: it is
+    /// reachable from `Config`, `Tokens` and every error path.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Identity {

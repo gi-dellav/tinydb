@@ -13,6 +13,7 @@ use clap::Parser;
 use tinydb_client_lib::pinned::{self, PinnedCert};
 use tinydb_client_lib::store::{DEFAULT_PORT, Store};
 
+use crate::auth::{Auth, Tokens};
 use crate::session::Identity;
 
 pub const INSTRUCTIONS: &str = "\
@@ -111,11 +112,41 @@ pub struct Args {
     #[arg(long, default_value_t = 10_000, value_name = "MS")]
     pub timeout_write_ms: u64,
 
+    /// How callers prove who they are (or env TINYDB_AUTH).
+    #[arg(long, value_enum, env = "TINYDB_AUTH", default_value_t = AuthMode::Password)]
+    pub auth: AuthMode,
+
+    /// The 0600 JSON file listing per-client tokens (needs --auth token):
+    /// `{"tokens": {"<token>": "<saved server>"}}`. Each token names a server
+    /// saved with `tinydb-cli server add`, so no password is ever written here.
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
+
+    /// The token this stdio process acts as (or env TINYDB_TOKEN). Not used
+    /// with --http, which reads one per request.
+    #[arg(long, env = "TINYDB_TOKEN", hide_env_values = true)]
+    pub token: Option<String>,
+
     /// Serve streamable HTTP on ADDR (e.g. 127.0.0.1:8765) instead of stdio.
     /// Lets one process serve several users: each request carries its own
-    /// `Authorization: Bearer USER:PASSWORD` header.
+    /// `Authorization` header.
     #[arg(long, value_name = "ADDR")]
     pub http: Option<String>,
+
+    /// The address clients reach this server at, e.g. https://mcp.example.com.
+    /// Required to bind a non-loopback ADDR; it becomes the only accepted
+    /// `Host` (and `Origin`) and appears in the 401 challenge.
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+}
+
+/// Which credential an `Authorization` header carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AuthMode {
+    /// `Bearer USER:PASSWORD`, forwarded to tinydb per request.
+    Password,
+    /// `Bearer <token>`, resolved to a server saved by `tinydb-cli`.
+    Token,
 }
 
 /// Where the MCP server talks.
@@ -158,6 +189,48 @@ pub struct Config {
     pub target: Target,
     pub gates: Gates,
     pub limits: Limits,
+    pub auth: Auth,
+    /// Set when clients reach this server at a name other than loopback.
+    pub public_url: Option<PublicUrl>,
+}
+
+/// Where clients reach this server, when it is not purely loopback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl {
+    /// `https://mcp.example.com` — the only browser `Origin` accepted.
+    pub origin: String,
+    /// `mcp.example.com[:port]` — the only `Host` accepted.
+    pub host: String,
+}
+
+impl PublicUrl {
+    fn parse(raw: &str) -> anyhow::Result<Self> {
+        let raw = raw.trim().trim_end_matches('/');
+        let (scheme, rest) = raw.split_once("://").ok_or_else(|| {
+            anyhow::anyhow!("--public-url needs a scheme, e.g. https://mcp.example.com")
+        })?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            anyhow::bail!("--public-url scheme must be http or https, got '{scheme}'");
+        }
+        let host = rest.split('/').next().unwrap_or(rest).to_ascii_lowercase();
+        if host.is_empty() {
+            anyhow::bail!("--public-url has no host: e.g. https://mcp.example.com");
+        }
+        Ok(Self {
+            origin: format!("{scheme}://{host}"),
+            host,
+        })
+    }
+}
+
+/// Would this bind address be reachable from another machine?
+fn bind_is_loopback(addr: &str) -> bool {
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    host.eq_ignore_ascii_case("localhost")
 }
 
 impl Config {
@@ -178,17 +251,89 @@ impl Config {
             Some(addr) => Transport::Http(addr.clone()),
             None => Transport::Stdio,
         };
+        let public_url = match &args.public_url {
+            Some(raw) => Some(PublicUrl::parse(raw)?),
+            None => None,
+        };
+        // Loopback needs nothing extra. Anything else is reachable from the
+        // network, so it must say which name it answers to.
+        if let Transport::Http(addr) = &transport
+            && public_url.is_none()
+            && !bind_is_loopback(addr)
+        {
+            anyhow::bail!(
+                "--http {addr} is reachable from other machines: also pass \
+                 --public-url https://HOST so only that Host is accepted, and \
+                 terminate TLS in front of it (the Authorization header is a \
+                 credential)"
+            );
+        }
 
+        if args.token.is_some() && args.http.is_some() {
+            anyhow::bail!(
+                "--token is not used with --http: every request carries its own \
+                 `Authorization: Bearer <token>`"
+            );
+        }
+        let tokens = match (args.auth, &args.token_file) {
+            (AuthMode::Token, Some(path)) => Some(Arc::new(Tokens::load(path)?)),
+            (AuthMode::Token, None) => anyhow::bail!(
+                "--auth token needs --token-file PATH: a 0600 JSON file shaped \
+                 `{{\"tokens\": {{\"<token>\": \"<saved server>\"}}}}`"
+            ),
+            (AuthMode::Password, Some(path)) => {
+                anyhow::bail!("{} is only read with --auth token", path.display())
+            }
+            (AuthMode::Password, None) => {
+                if args.token.is_some() {
+                    anyhow::bail!(
+                        "--token is only used with --auth token: a token names a server \
+                         saved by `tinydb-cli server add`"
+                    );
+                }
+                None
+            }
+        };
+
+        // In token mode the token names the saved server, so it also decides
+        // the host, the pinned certificate and the identity: the process needs
+        // no `--server` and no password.
+        let token_entry = match (&tokens, args.http.is_some()) {
+            // Over HTTP the token arrives per request, so there is no fixed one.
+            (Some(_), true) => None,
+            (Some(tokens), false) => {
+                if args.server.is_some() {
+                    anyhow::bail!(
+                        "--server and --auth token name the same thing: a token already \
+                         selects a server saved with `tinydb-cli server add`"
+                    );
+                }
+                let raw = args.token.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--auth token over stdio needs --token (or TINYDB_TOKEN): a stdio \
+                         server is one client and has no per-request channel"
+                    )
+                })?;
+                Some(tokens.entry(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown token: it is not listed in {}",
+                        args.token_file
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                })?)
+            }
+            (None, _) => None,
+        };
         // A saved profile is the only place credentials can live without
         // showing up in a process listing or a config file.
-        let saved = match &args.server {
-            Some(name) => match Store::open().get(name)? {
-                Some(p) => Some(p),
-                None => anyhow::bail!(
-                    "unknown server '{name}' (see `tinydb-cli server list`; \
-                     add it with `tinydb-cli server add {name} --host HOST:PORT`)"
-                ),
-            },
+        let saved = match token_entry
+            .as_ref()
+            .map(|e| e.profile.clone())
+            .or_else(|| args.server.clone())
+        {
+            Some(name) => Some(saved_profile(&name)?),
             None => None,
         };
 
@@ -209,13 +354,15 @@ impl Config {
             Arc::new(resolve_tls(&args, saved.as_ref().and_then(|p| p.cert_pem.clone())).await?);
 
         let credentials = if args.http.is_some() {
-            if args.user.is_some() || args.password.is_some() {
+            if args.user.is_some() || args.password.is_some() || args.password_file.is_some() {
                 anyhow::bail!(
                     "--user/--password are not used with --http: each request carries \
-                     its own `Authorization: Bearer USER:PASSWORD` header"
+                     its own `Authorization` header"
                 );
             }
             None
+        } else if let Some(entry) = &token_entry {
+            Some(entry.identity.clone())
         } else {
             let user = args
                 .user
@@ -267,6 +414,11 @@ impl Config {
                     read_timeout: Duration::from_millis(args.timeout_read_ms),
                     write_timeout: Duration::from_millis(args.timeout_write_ms),
                 },
+                auth: match &tokens {
+                    Some(tokens) => Auth::Token(tokens.clone()),
+                    None => Auth::Password,
+                },
+                public_url,
             },
             transport,
         ))
@@ -334,6 +486,16 @@ fn split_host_port(s: &str) -> (Option<String>, Option<u16>) {
         }
         _ => (Some(s.to_string()), None),
     }
+}
+
+fn saved_profile(name: &str) -> anyhow::Result<tinydb_client_lib::store::Profile> {
+    let Some(profile) = Store::open().get(name)? else {
+        anyhow::bail!(
+            "unknown server '{name}' (see `tinydb-cli server list`; \
+             add it with `tinydb-cli server add {name} --host HOST:PORT`)"
+        );
+    };
+    Ok(profile)
 }
 
 fn read_pem_file(path: &std::path::Path) -> anyhow::Result<String> {
@@ -735,6 +897,124 @@ mod tests {
         let (cfg, transport) = Config::resolve(a).await.unwrap();
         assert_eq!(transport, Transport::Http("127.0.0.1:8765".into()));
         assert!(cfg.target.credentials.is_none());
+    }
+
+    #[tokio::test]
+    async fn token_auth_without_a_token_file_is_refused() {
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--auth",
+            "token",
+        ]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(err.contains("--auth token needs --token-file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_token_file_or_token_outside_token_mode_is_refused() {
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--token-file",
+            "/tmp/nowhere.json",
+        ]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(err.contains("only read with --auth token"), "{err}");
+
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--token",
+            "tok",
+        ]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(err.contains("only used with --auth token"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_token_is_not_used_with_http() {
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--http",
+            "127.0.0.1:8765",
+            "--auth",
+            "token",
+            "--token-file",
+            "/tmp/nowhere.json",
+            "--token",
+            "tok",
+        ]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(err.contains("not used with --http"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_on_a_public_address_needs_a_public_url() {
+        let a = Args::parse_from(["tinydb-mcp", "--insecure", "--http", "0.0.0.0:8765"]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(err.contains("--public-url"), "{err}");
+
+        // Loopback needs nothing extra.
+        let a = Args::parse_from(["tinydb-mcp", "--insecure", "--http", "[::1]:8765"]);
+        let (cfg, _) = Config::resolve(a).await.unwrap();
+        assert!(cfg.public_url.is_none());
+
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--http",
+            "0.0.0.0:8765",
+            "--public-url",
+            "https://DB.example.com/mcp/",
+        ]);
+        let (cfg, transport) = Config::resolve(a).await.unwrap();
+        assert_eq!(transport, Transport::Http("0.0.0.0:8765".into()));
+        assert_eq!(
+            cfg.public_url,
+            Some(PublicUrl {
+                origin: "https://db.example.com".into(),
+                host: "db.example.com".into()
+            })
+        );
+    }
+
+    #[test]
+    fn public_urls_need_a_web_scheme_and_a_host() {
+        assert_eq!(
+            PublicUrl::parse("https://db.example.com:8443/").unwrap(),
+            PublicUrl {
+                origin: "https://db.example.com:8443".into(),
+                host: "db.example.com:8443".into()
+            }
+        );
+        for bad in ["db.example.com", "ftp://db.example.com", "https://"] {
+            assert!(PublicUrl::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_loopback_binds_are_unremarkable() {
+        assert!(bind_is_loopback("127.0.0.1:8765"));
+        assert!(bind_is_loopback("127.0.0.5:8765"));
+        assert!(bind_is_loopback("[::1]:8765"));
+        assert!(bind_is_loopback("localhost:8765"));
+        assert!(!bind_is_loopback("0.0.0.0:8765"));
+        assert!(!bind_is_loopback("[::]:8765"));
+        assert!(!bind_is_loopback("db.lan:8765"));
     }
 
     #[tokio::test]

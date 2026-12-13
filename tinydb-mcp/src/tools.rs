@@ -495,7 +495,7 @@ impl TinyDb {
         if let Some(identity) = &self.config.target.credentials {
             return Ok(identity.clone());
         }
-        identity_from_request(ctx)
+        identity_from_request(&self.config.auth, ctx)
     }
 
     fn write_refusal(&self) -> Option<String> {
@@ -555,37 +555,60 @@ fn non_empty(params: Vec<Value>) -> Option<Vec<Value>> {
     }
 }
 
-/// Credentials travel as `Authorization: Bearer USER:PASSWORD`.
-///
 /// Only reachable in `--http` mode: a streamable-HTTP request carries its own
 /// headers, so one process can serve several users. Over stdio there is no such
-/// channel, which is why stdio mode needs `--server`/`--user`.
+/// channel, which is why stdio mode needs `--server`/`--user`/`--token`.
+///
+/// With [`crate::auth::Auth::Token`] the transport middleware has already
+/// validated the token and put the [`Identity`] into the request extensions, so
+/// this never re-parses the header: a value shaped like `USER:PASSWORD` cannot
+/// impersonate anybody when the server is in token mode.
 #[cfg(feature = "http")]
-fn identity_from_request(ctx: &RequestContext<RoleServer>) -> Result<Identity, String> {
-    let parts = ctx
-        .extensions
-        .get::<http::request::Parts>()
-        .ok_or_else(missing_credentials)?;
-    let raw = parts
-        .headers
-        .get(http::header::AUTHORIZATION)
-        .ok_or_else(missing_credentials)?
-        .to_str()
-        .map_err(|_| "invalid Authorization header".to_string())?;
-    parse_authorization(raw)
+fn identity_from_request(
+    auth: &crate::auth::Auth,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<Identity, String> {
+    let parts = ctx.extensions.get::<http::request::Parts>();
+    if let Some(identity) = parts.and_then(|p| p.extensions.get::<Identity>()) {
+        return Ok(identity.clone());
+    }
+    match (auth, parts) {
+        (crate::auth::Auth::Password, Some(parts)) => {
+            let raw = parts
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .ok_or_else(|| missing_credentials(auth))?
+                .to_str()
+                .map_err(|_| "invalid Authorization header".to_string())?;
+            parse_authorization(raw)
+        }
+        _ => Err(missing_credentials(auth)),
+    }
 }
 
 /// Without the `http` feature there is no per-request channel, so a server
 /// configured without a fixed identity can only refuse.
 #[cfg(not(feature = "http"))]
-fn identity_from_request(_ctx: &RequestContext<RoleServer>) -> Result<Identity, String> {
-    Err(missing_credentials())
+fn identity_from_request(
+    auth: &crate::auth::Auth,
+    _ctx: &RequestContext<RoleServer>,
+) -> Result<Identity, String> {
+    Err(missing_credentials(auth))
 }
 
-fn missing_credentials() -> String {
-    "no credentials for this request: send `Authorization: Bearer USER:PASSWORD` \
-     (this server was started with --http, so every request must identify its user)"
-        .to_string()
+fn missing_credentials(auth: &crate::auth::Auth) -> String {
+    match auth {
+        crate::auth::Auth::Password => {
+            "no credentials for this request: send `Authorization: Bearer USER:PASSWORD` \
+             (this server was started with --http, so every request must identify its user)"
+                .to_string()
+        }
+        crate::auth::Auth::Token(_) => {
+            "no credentials for this request: send `Authorization: Bearer <token>` \
+             (the token must be listed in this server's --token-file)"
+                .to_string()
+        }
+    }
 }
 
 /// Parse `Bearer USER:PASSWORD` (or `Basic base64`-free equivalents). The
@@ -676,6 +699,8 @@ mod tests {
                 read_timeout: Duration::from_secs(2),
                 write_timeout: Duration::from_secs(2),
             },
+            auth: crate::auth::Auth::Password,
+            public_url: None,
         })
     }
 
