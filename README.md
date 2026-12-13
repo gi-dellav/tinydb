@@ -9,6 +9,7 @@ The server reads an optional `<root>/config.toml` file at startup (`<root>` is `
 Precedence, lowest to highest: built-in defaults, the file, then CLI flags.
 ```toml
 [server]
+host = "127.0.0.1"             # loopback by default; "0.0.0.0" = all interfaces
 port = 4777
 # cert = "/path/cert.pem"      # --cert still wins
 # key  = "/path/key.pem"       # --key  still wins
@@ -36,6 +37,18 @@ write_timeout_ms = 7500        # 0 = no limit
 max_result_bytes = 16777216    # 0 = no limit, max 16 MiB
 ```
 
+`--host` and `--port` override the file. Only a literal IP is accepted, so the
+interface bound is always the one you wrote.
+
+Startup tightens permissions on the data root: `<root>`, `dbs/`, `certs/`,
+`backups/` are chmod 0700, `users.db` and `key.pem` 0600. Nothing under the
+root is readable by another account.
+
+One server per root: an exclusive lock on `<root>/.lock` is held for the life
+of the process (released by the kernel on exit, so a crash leaves no stale
+lock). A second instance on the same root refuses to start — it would fight
+the first over drop/restore file swaps.
+
 ## Backups
 
 Snapshots are server-side files (`<root>/backups/<db>/<id>.db`), taken with
@@ -55,6 +68,7 @@ tinydb-cli backup restore --db shop --id ID  # asks for confirmation
 
 All four are Admin-only. Restore first snapshots the current data, so a wrong
 restore is undoable (the CLI prints the undo id). Copy `<root>/backups/` off
-the machine for real disaster recovery — a snapshot on the same disk is not a
-backup. Snapshots are plain SQLite files: `#users` ones contain password
-hashes, so keep `~/.tinydb` at mode 0700.
+Copy `<root>/backups/` off the machine for real disaster recovery — a snapshot on the same disk is not a
+backup. Snapshots are plain SQLite files (`#users` ones contain password
+hashes); they sit under the 0700 root, so also keep the copy you carry off
+the machine private.

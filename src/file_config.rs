@@ -67,6 +67,9 @@ pub struct BackupSection {
 pub struct ServerSection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// IP address to bind (`"127.0.0.1"` = loopback only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// PEM certificate path; `--cert` still wins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cert: Option<String>,
@@ -195,6 +198,10 @@ impl FileConfig {
         self.server.port
     }
 
+    pub fn host(&self) -> Option<&str> {
+        self.server.host.as_deref()
+    }
+
     pub fn cert(&self) -> Option<&str> {
         self.server.cert.as_deref()
     }
@@ -207,6 +214,7 @@ impl FileConfig {
     /// fully-populated starter file.
     pub fn from_effective(
         port: u16,
+        host: &str,
         cert: &Path,
         key: &Path,
         cfg: &DbConfig,
@@ -215,6 +223,7 @@ impl FileConfig {
         Self {
             server: ServerSection {
                 port: Some(port),
+                host: Some(host.to_string()),
                 cert: Some(cert.display().to_string()),
                 key: Some(key.display().to_string()),
             },
@@ -316,11 +325,12 @@ mod tests {
         let path = temp_path("server");
         std::fs::write(
             &path,
-            "[server]\nport = 5000\ncert = \"/tmp/c.pem\"\nkey = \"/tmp/k.pem\"\n",
+            "[server]\nport = 5000\nhost = \"0.0.0.0\"\ncert = \"/tmp/c.pem\"\nkey = \"/tmp/k.pem\"\n",
         )
         .unwrap();
         let file = FileConfig::load(&path).unwrap().unwrap();
         assert_eq!(file.port(), Some(5000));
+        assert_eq!(file.host(), Some("0.0.0.0"));
         assert_eq!(file.cert(), Some("/tmp/c.pem"));
         assert_eq!(file.key(), Some("/tmp/k.pem"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -342,6 +352,7 @@ mod tests {
         };
         let file = FileConfig::from_effective(
             4778,
+            "127.0.0.1",
             Path::new("/tmp/c.pem"),
             Path::new("/tmp/k.pem"),
             &cfg,
@@ -357,6 +368,7 @@ mod tests {
         assert_eq!(merged.max_rows, 500);
         assert_eq!(merged.max_result_bytes, cfg.max_result_bytes);
         assert_eq!(back.port(), Some(4778));
+        assert_eq!(back.host(), Some("127.0.0.1"));
         assert_eq!(back.key(), Some("/tmp/k.pem"));
         // The [backup] section round-trips too.
         let mut merged_backup = BackupConfig::default();

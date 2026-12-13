@@ -42,6 +42,10 @@ impl TinyPaths {
         }
     }
 
+    /// Create the data root and its subdirectories, then restrict them to the
+    /// server user: `users.db` holds password hashes and every database file
+    /// lives here, so nothing below `<root>` may be readable or traversable by
+    /// another account (the open-time umask usually leaves 0755/0644).
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dbs_dir)?;
         std::fs::create_dir_all(&self.certs_dir)?;
@@ -49,6 +53,15 @@ impl TinyPaths {
         std::fs::create_dir_all(&self.backups_dir)?;
         if let Some(parent) = self.users_db.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        restrict(&self.root, 0o700)?;
+        restrict(&self.dbs_dir, 0o700)?;
+        restrict(&self.certs_dir, 0o700)?;
+        #[cfg(feature = "backup")]
+        restrict(&self.backups_dir, 0o700)?;
+        // The private key is the server identity: only its owner may read it.
+        if self.key_file.exists() {
+            restrict(&self.key_file, 0o600)?;
         }
         Ok(())
     }
@@ -84,8 +97,22 @@ impl TinyPaths {
     }
 }
 
+/// Set `path` to `mode` (unix only; a no-op elsewhere). Failing to tighten
+/// permissions is an error, not a warning: a world-readable `users.db` is a
+/// secret leak, so startup must not continue past it.
+pub fn restrict(path: &std::path::Path, mode: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| anyhow::anyhow!("chmod {mode:o} {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 /// Validate a backup id (the only part of a snapshot path a client controls).
-///
 /// Rules: non-empty, max 64 chars, `[0-9A-Za-z_-]` only — so an id can never
 /// escape the per-database backups directory.
 #[cfg(feature = "backup")]
@@ -179,6 +206,35 @@ mod tests {
             p.db_path("#s").unwrap(),
             PathBuf::from("/tmp/x/dbs/#s.db")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dirs_locks_everything_down_to_the_server_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "tinydb-perm-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // A root created with the usual umask must be tightened, not left alone.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let p = TinyPaths::from_root(root.clone());
+        p.ensure_dirs().unwrap();
+        for dir in [&root, &p.dbs_dir, &p.certs_dir] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
+
+        let users = root.join("users.db");
+        std::fs::write(&users, b"x").unwrap();
+        restrict(&users, 0o600).unwrap();
+        let mode = std::fs::metadata(&users).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(feature = "backup")]

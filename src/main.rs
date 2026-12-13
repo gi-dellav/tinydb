@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod dbadmin;
 mod file_config;
+mod lock;
 mod paths;
 mod server;
 mod stats;
@@ -21,6 +22,10 @@ use crate::paths::TinyPaths;
 use crate::server::{ServerState, serve};
 use crate::stats::Stats;
 
+/// Loopback by default: exposing SQLite over the network is opt-in
+/// (`--host`/`[server] host`), never a default.
+const DEFAULT_HOST: &str = "127.0.0.1";
+
 const LOGO: &str = r#"
    __  _                 ____
   / /_(_)___  __  ______/ / /_
@@ -29,6 +34,17 @@ const LOGO: &str = r#"
 \__/_/_/ /_/\__, /\__,_/_.___/
            /____/
 "#;
+
+/// Say plainly when the listener is reachable from other machines.
+fn bind_note(ip: std::net::IpAddr) -> &'static str {
+    match ip {
+        std::net::IpAddr::V4(v4) if v4.is_loopback() => "loopback only (this machine)",
+        std::net::IpAddr::V6(v6) if v6.is_loopback() => "loopback only (this machine)",
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => "all interfaces — firewalled?",
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => "all interfaces — firewalled?",
+        _ => "one interface — firewalled?",
+    }
+}
 
 /// `label  value` row inside the startup block.
 fn kv(label: &str, value: &str) {
@@ -41,13 +57,14 @@ fn kv2(l1: &str, v1: &str, l2: &str, v2: &str) {
 }
 
 fn usage() -> &'static str {
-    "usage: tinydb [--config FILE] [--no-config] [--print-config] [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--max-result-bytes N] [--query-timeout-ms N]"
+    "usage: tinydb [--config FILE] [--no-config] [--print-config] [--host IP] [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--max-result-bytes N] [--query-timeout-ms N]"
 }
 
 /// Command-line values. Each is `Option` so an absent flag leaves the
 /// `config.toml` value in place.
 #[derive(Default)]
 struct Overrides {
+    host: Option<String>,
     port: Option<u16>,
     cert: Option<String>,
     key: Option<String>,
@@ -134,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
             "--config" => config_path = Some(value(&mut args, "--config")?.into()),
             "--no-config" => no_config = true,
             "--print-config" => print_config = true,
+            "--host" => o.host = Some(value(&mut args, "--host")?),
             "--port" => o.port = Some(num("--port", &value(&mut args, "--port")?)?),
             "--cert" => o.cert = Some(value(&mut args, "--cert")?),
             "--key" => o.key = Some(value(&mut args, "--key")?),
@@ -221,12 +239,24 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("command line: {e}"))?;
 
     // Server-level settings: file first, flags win.
+    let mut host = file
+        .as_ref()
+        .and_then(|f| f.host().map(str::to_string))
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let mut port = file.as_ref().and_then(FileConfig::port).unwrap_or(4777);
     let mut cert_override = file.as_ref().and_then(|f| f.cert().map(str::to_string));
     let mut key_override = file.as_ref().and_then(|f| f.key().map(str::to_string));
+    if let Some(h) = o.host {
+        host = h;
+    }
     if let Some(p) = o.port {
         port = p;
     }
+    // A literal IP only: binding a DNS name would resolve at startup and could
+    // silently land on a different interface than the operator meant.
+    let ip: std::net::IpAddr = host.parse().map_err(|_| {
+        anyhow::anyhow!("invalid --host '{host}': expected an IP address (e.g. 127.0.0.1, 0.0.0.0, ::1)")
+    })?;
     if let Some(c) = o.cert {
         cert_override = Some(c);
     }
@@ -251,6 +281,7 @@ async fn main() -> anyhow::Result<()> {
     if print_config {
         let merged = FileConfig::from_effective(
             port,
+            &ip.to_string(),
             &paths.cert_file,
             &paths.key_file,
             &config,
@@ -263,8 +294,15 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(config);
     paths.ensure_dirs()?;
 
-    // Init users.db (schema + pragmas).
+    // One server per data root: drop/restore swap files under open handles, so
+    // a second instance on the same directory would corrupt the first. Held
+    // until this function returns.
+    let _root_lock = lock::RootLock::acquire(&paths.root)?;
+
+    // Init users.db (schema + pragmas), then close it from other accounts:
+    // it stores password hashes.
     users::open_users_db(&paths.users_db, &config)?;
+    paths::restrict(&paths.users_db, 0o600)?;
 
     // Bootstrap admin on empty users table. The generated password is held
     // back so the whole startup picture is printed in one readable block.
@@ -309,12 +347,14 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
     };
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let listener = tokio::net::TcpListener::bind((ip, port)).await?;
+    let local = listener.local_addr()?;
 
     println!();
-    println!("  ready — listening on 0.0.0.0:{port}");
+    println!("  ready — listening on {local}");
     println!();
     kv("root", &paths.root.display().to_string());
+    kv("bind", bind_note(ip));
     kv(
         "config",
         &match &file {
