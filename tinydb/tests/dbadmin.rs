@@ -182,14 +182,19 @@ fn list_tolerates_a_missing_or_unreadable_dbs_dir() {
 #[cfg(unix)]
 #[test]
 fn list_skips_directories_and_undecodable_names() {
-    use std::os::unix::ffi::OsStringExt;
     let root = temp_root("dirskip");
     let (admin, _w, _r, paths) = admin(root.clone());
     admin.create("keep").unwrap();
     std::fs::create_dir_all(paths.dbs_dir.join("subdir")).unwrap();
     // A file whose name is not UTF-8 cannot be a logical database name.
-    let odd = std::ffi::OsString::from_vec(b"odd\xff.db".to_vec());
-    std::fs::write(paths.dbs_dir.join(odd), b"x").unwrap();
+    // macOS (APFS/HFS+) refuses to create such names at all (EILSEQ), so
+    // they only exist on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = std::ffi::OsString::from_vec(b"odd\xff.db".to_vec());
+        std::fs::write(paths.dbs_dir.join(odd), b"x").unwrap();
+    }
     assert_eq!(
         admin.list().unwrap(),
         vec!["#users".to_string(), "keep".to_string()]
@@ -287,6 +292,12 @@ mod backup {
         r.rows[0][0].as_i64().unwrap()
     }
 
+    fn journal_mode(path: PathBuf) -> String {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn backup_then_restore_returns_the_old_rows() {
         let root = temp_root("restore");
@@ -353,6 +364,10 @@ mod backup {
             "stale WAL removed"
         );
         assert!(!PathBuf::from(format!("{base}-shm")).exists());
+        // A restored file must stand alone: it is staged in rollback-journal
+        // mode, so a read-only connection can open it before anyone writes
+        // (a WAL file without sidecars cannot be opened read-only on macOS).
+        assert_eq!(journal_mode(paths.db_path("w").unwrap()), "delete");
 
         // The name is usable immediately: the writer reopens the file.
         writes

@@ -216,16 +216,19 @@ impl DbAdmin {
                 .paths
                 .dbs_dir
                 .join(format!(".{name}.db.restore-{}.tmp", std::process::id()));
-            let copied = std::fs::copy(&snapshot, &tmp)
-                .with_context(|| format!("copy {} to {}", snapshot.display(), tmp.display()))
-                .and_then(|_| {
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&tmp)?;
-                    f.sync_all()?;
-                    Ok(())
-                });
+            let copied: anyhow::Result<()> = (|| {
+                std::fs::copy(&snapshot, &tmp)
+                    .with_context(|| format!("copy {} to {}", snapshot.display(), tmp.display()))?;
+                standalone_journal(&tmp)?;
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&tmp)
+                    .with_context(|| format!("open {}", tmp.display()))?;
+                f.sync_all()
+                    .with_context(|| format!("fsync {}", tmp.display()))?;
+                Ok(())
+            })();
             if let Err(e) = copied {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
@@ -241,6 +244,21 @@ impl DbAdmin {
         self.writes.clear_closing(name);
         res.map(|()| undo)
     }
+}
+
+/// Put a staged restore copy back in rollback-journal mode.
+///
+/// The copy inherits the snapshot's page-1 header, WAL included, but no
+/// `-wal`/`-shm`: reading such a file needs those sidecars to be created
+/// first, and a read-only connection cannot do that everywhere (Apple's
+/// SQLite refuses, so reads of a restored database failed on macOS). A
+/// rollback-journal file is standalone and readable as it is; the writer
+/// switches it back to WAL when it next opens the database.
+fn standalone_journal(path: &Path) -> anyhow::Result<()> {
+    let conn =
+        rusqlite::Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    conn.execute_batch("PRAGMA journal_mode=DELETE;")
+        .with_context(|| format!("reset journal mode of {}", path.display()))
 }
 
 /// Delete the `-wal`/`-shm`/`-journal` files belonging to `path`.

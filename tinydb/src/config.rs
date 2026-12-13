@@ -158,9 +158,17 @@ impl DbConfig {
         // Defensive mode: untrusted SQL can't corrupt the schema or misuse
         // PRAGMAs (defense in depth alongside trusted_schema=OFF below).
         let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+        // Journal mode is persistent in the file, so a reader inherits it
+        // anyway — and a read-only connection cannot change it: on a
+        // rollback-journal file (e.g. one just restored) the write attempt
+        // fails outright. Only writers switch it.
+        let journal = if conn.is_readonly("main")? {
+            ""
+        } else {
+            "PRAGMA journal_mode=WAL; "
+        };
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; \
-             PRAGMA synchronous={}; \
+            "{journal}PRAGMA synchronous={}; \
              PRAGMA busy_timeout=5000; \
              PRAGMA temp_store={}; \
              PRAGMA cache_size={cache_kib}; \
