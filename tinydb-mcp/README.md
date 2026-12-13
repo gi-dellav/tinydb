@@ -11,6 +11,7 @@ the database as MCP tools, so an assistant can inspect schemas and run SQL.
 | Tool | Gate | What it does |
 |---|---|---|
 | `server_status` | — | target, account role, active gates, limits, connection health |
+| `server_stats` | — | reads/writes/batches counters, averages, slow counts, read-pool hits |
 | `list_databases` | — | databases your account can open (`#...` hidden for non-admins) |
 | `list_tables` | — | tables and views in one database |
 | `describe_table` | — | columns, indexes and foreign keys |
@@ -19,6 +20,10 @@ the database as MCP tools, so an assistant can inspect schemas and run SQL.
 | `write_batch` | `--read-only` | several statements, atomic |
 | `create_database` | `--allow-admin` | create an empty database |
 | `drop_database` | `--allow-admin` | delete a database (also needs `confirm: true`) |
+| `list_backups` | `--allow-admin`, `--no-backup` | snapshots, newest first; omit `db` for all |
+| `backup_database` | `--allow-admin`, `--no-backup` | snapshot a database now |
+| `restore_database` | `--allow-admin`, `--no-backup`, `--no-destructive` | replace a database with a snapshot (`confirm: true`) |
+| `delete_backup` | `--allow-admin`, `--no-backup`, `--no-destructive` | delete one snapshot (`confirm: true`) |
 
 Every result carries a text table *and* `structuredContent`, so both chat clients
 and structured agents can consume it.
@@ -154,6 +159,25 @@ So for real isolation give the MCP server a dedicated Standard account. Then
 `--read-only` protects even an admin account, and `--allow-admin` with a
 Standard account still fails — the server's `forbidden` message is passed through
 verbatim, so the assistant learns why instead of retrying.
+
+Backups get their own two gates, because "let the assistant write" and "let it
+undo a write by restoring a snapshot" are different amounts of trust:
+
+| Flags | Writes | Backup tools |
+|---|---|---|
+| (none) | yes | no: they need `--allow-admin`, like `db_*` |
+| `--allow-admin` | yes | all four |
+| `--allow-admin --no-destructive` | yes | list + create; `restore_database` and `delete_backup` refuse |
+| `--allow-admin --no-backup` | yes | none: every backup tool refuses |
+| `--read-only` | no | none (it contradicts `--allow-admin`) |
+
+`restore_database` overwrites a database and `delete_backup` destroys a
+snapshot; both also need `confirm: true`. `backup_database` is the cheap
+insurance against a `write_query` the assistant regrets — with
+`--no-destructive` set, an operator keeps that insurance without handing over
+the two calls that cannot be undone. Backup op codes are Admin-only server-side
+and only exist in a tinydb built with its `backup` feature; without it the
+server's own "backups are not supported by this build" is passed through.
 
 Limits: `--max-rows` (default 200) caps rows per query and `--max-batch`
 (default 100) caps statements per batch; `--timeout-read-ms` /

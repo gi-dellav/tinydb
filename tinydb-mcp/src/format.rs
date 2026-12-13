@@ -6,7 +6,7 @@
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
-use tinydb_proto_lib::Response;
+use tinydb_proto_lib::{BackupInfo, Response};
 
 /// Longest cell rendered in the text table before truncation.
 const CELL: usize = 60;
@@ -76,6 +76,36 @@ pub fn write_output(resp: &Response) -> Output {
         data["statements"] = json!(statements);
     }
     Output { text, data }
+}
+
+/// One snapshot as a table-ready line: db, id, size and age.
+pub fn backup_line(info: &BackupInfo) -> String {
+    format!(
+        "{}  {}  {} bytes  created_ms={}",
+        info.db, info.id, info.bytes, info.created_ms
+    )
+}
+
+/// The `list_backups` answer: one line per snapshot plus the same data as JSON.
+pub fn backups_output(backups: &[BackupInfo]) -> Output {
+    let mut text = if backups.is_empty() {
+        "(no backups)".to_string()
+    } else {
+        backups
+            .iter()
+            .map(backup_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    text.push_str(&format!(
+        "\n({} backup{})",
+        backups.len(),
+        plural(backups.len())
+    ));
+    Output {
+        text,
+        data: json!({ "backups": backups }),
+    }
 }
 
 /// Rows as an array of objects, so an agent can address columns by name.

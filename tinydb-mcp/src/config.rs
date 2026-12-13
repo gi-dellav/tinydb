@@ -27,6 +27,9 @@ instead of splicing them into the SQL text.\n\
 Writes take effect immediately and cannot be undone; use `write_batch` when several \
 statements must succeed or fail together.\n\
 \n\
+`list_backups` and `backup_database` snapshot a database; `restore_database` and \
+`delete_backup` are the only calls that destroy one, and both need `confirm: true`.\n\
+\n\
 Databases whose name starts with `#` are admin-only; names starting with `~` are \
 read-only for non-admin accounts. `list_databases` only ever shows what your account \
 can open.";
@@ -91,10 +94,21 @@ pub struct Args {
     #[arg(long)]
     pub read_only: bool,
 
-    /// Expose `create_database` and `drop_database`. Requires an Admin tinydb
-    /// account; with a Standard account they fail with the server's refusal.
+    /// Expose `create_database`, `drop_database` and the backup tools. Requires
+    /// an Admin tinydb account; with a Standard account they fail with the
+    /// server's refusal.
     #[arg(long)]
     pub allow_admin: bool,
+
+    /// Refuse every backup tool: listing, creating, restoring and deleting.
+    /// Writes stay available.
+    #[arg(long)]
+    pub no_backup: bool,
+
+    /// Keep writes and backup listing/creation, but refuse the two calls that
+    /// cannot be undone: `restore_database` and `delete_backup`.
+    #[arg(long)]
+    pub no_destructive: bool,
 
     /// Maximum rows returned by one query.
     #[arg(long, default_value_t = 200, value_name = "N")]
@@ -168,12 +182,18 @@ pub struct Target {
     pub max_sessions: usize,
 }
 
-/// Safety gates. Both are guardrails layered on top of the real boundary, the
-/// tinydb account's role.
+/// Safety gates. All of them are guardrails layered on top of the real
+/// boundary, the tinydb account's role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gates {
+    /// Refuse every write tool.
     pub read_only: bool,
+    /// Expose the admin-only tools: database lifecycle and backups.
     pub allow_admin: bool,
+    /// Refuse every backup tool.
+    pub no_backup: bool,
+    /// Refuse `restore_database` and `delete_backup`, which cannot be undone.
+    pub no_destructive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +427,8 @@ impl Config {
                 gates: Gates {
                     read_only: args.read_only,
                     allow_admin: args.allow_admin,
+                    no_backup: args.no_backup,
+                    no_destructive: args.no_destructive,
                 },
                 limits: Limits {
                     max_rows: args.max_rows,
@@ -1027,6 +1049,7 @@ mod tests {
             "--password",
             "pw",
             "--read-only",
+            "--no-backup",
             "--max-rows",
             "5",
             "--max-batch",
@@ -1035,7 +1058,28 @@ mod tests {
         let (cfg, _) = Config::resolve(a).await.unwrap();
         assert!(cfg.gates.read_only);
         assert!(!cfg.gates.allow_admin);
+        assert!(cfg.gates.no_backup);
+        assert!(!cfg.gates.no_destructive, "not passed, so backups stay");
         assert_eq!(cfg.limits.max_rows, 5);
         assert_eq!(cfg.limits.max_batch, 3);
+    }
+
+    #[tokio::test]
+    async fn no_destructive_keeps_writes_and_backups() {
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--allow-admin",
+            "--no-destructive",
+        ]);
+        let (cfg, _) = Config::resolve(a).await.unwrap();
+        assert!(cfg.gates.allow_admin);
+        assert!(cfg.gates.no_destructive);
+        assert!(!cfg.gates.no_backup, "backups themselves stay available");
+        assert!(!cfg.gates.read_only);
     }
 }

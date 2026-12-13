@@ -1,10 +1,12 @@
 //! The MCP tool surface.
 //!
 //! Reads are always available. Writes are refused when the operator started
-//! the server with `--read-only`, and database lifecycle tools are refused
-//! unless `--allow-admin` was given. Those two flags are guardrails; the real
-//! boundary is the tinydb account's role, which the server enforces itself and
-//! whose refusals are passed through verbatim.
+//! the server with `--read-only`, database lifecycle and backup tools are
+//! refused unless `--allow-admin` was given, `--no-backup` drops the backup
+//! tools entirely, and `--no-destructive` keeps them minus the two calls that
+//! cannot be undone (`restore_database`, `delete_backup`). Those flags are
+//! guardrails; the real boundary is the tinydb account's role, which the server
+//! enforces itself and whose refusals are passed through verbatim.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +19,8 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router
 use serde::Deserialize;
 use serde_json::Value;
 use tinydb_proto_lib::{
-    OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request,
-    Response,
+    OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
+    OP_DB_RESTORE, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request, Response,
 };
 
 use crate::config::Config;
@@ -95,6 +97,33 @@ pub struct DropDatabase {
     pub confirm: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct Backups {
+    /// Logical database name, or omit it for every database's snapshots.
+    #[serde(default)]
+    pub db: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RestoreBackup {
+    /// Logical database name.
+    pub db: String,
+    /// Snapshot id from `list_backups`; never guessed.
+    pub backup: String,
+    /// Must be true: the current contents of the database are replaced.
+    pub confirm: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteBackup {
+    /// Logical database name.
+    pub db: String,
+    /// Snapshot id from `list_backups`.
+    pub backup: String,
+    /// Must be true: a deleted snapshot cannot be recovered.
+    pub confirm: bool,
+}
+
 #[tool_router]
 impl TinyDb {
     pub fn new(config: Arc<Config>, backend: Arc<Backend>) -> Self {
@@ -137,6 +166,8 @@ impl TinyDb {
             format!("role: {}", role.as_deref().unwrap_or("not connected yet")),
             format!("read-only: {}", self.config.gates.read_only),
             format!("admin tools: {}", self.config.gates.allow_admin),
+            format!("backup tools: {}", !self.config.gates.no_backup),
+            format!("destructive tools: {}", !self.config.gates.no_destructive),
             format!("max_rows: {}", self.config.limits.max_rows),
             format!("max_batch: {}", self.config.limits.max_batch),
             format!(
@@ -153,8 +184,18 @@ impl TinyDb {
         }
         if !self.config.gates.allow_admin {
             lines.push(
-                "create_database and drop_database are disabled (start with \
+                "database lifecycle and backup tools are disabled (start with \
                  --allow-admin to enable them)."
+                    .to_string(),
+            );
+        }
+        if self.config.gates.no_backup {
+            lines.push("every backup tool will refuse (--no-backup).".to_string());
+        }
+        if self.config.gates.no_destructive {
+            lines.push(
+                "restore_database and delete_backup will refuse (--no-destructive); \
+                 writes and backups still work."
                     .to_string(),
             );
         }
@@ -167,9 +208,43 @@ impl TinyDb {
             "role": role,
             "read_only": self.config.gates.read_only,
             "admin_tools": self.config.gates.allow_admin,
+            "backup_tools": !self.config.gates.no_backup,
+            "destructive_tools": !self.config.gates.no_destructive,
             "max_rows": self.config.limits.max_rows,
             "max_batch": self.config.limits.max_batch,
         }));
+        Ok(result)
+    }
+
+    #[tool(
+        description = "Server-wide counters since tinydb started: reads, writes and \
+                       batches (total, ok, errors, slow, average ms) plus read-pool \
+                       hits/misses.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn server_stats(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let identity = match self.identity(&ctx) {
+            Ok(id) => id,
+            Err(message) => return Ok(Output::error(message)),
+        };
+        let resp = match self
+            .call(
+                &identity,
+                Request::new(OP_STATS),
+                self.config.limits.read_timeout,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(message) => return Ok(Output::error(message)),
+        };
+        let stats = resp.stats.unwrap_or(Value::Null);
+        let text = serde_json::to_string_pretty(&stats).unwrap_or_else(|_| stats.to_string());
+        let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
+        result.structured_content = Some(stats);
         Ok(result)
     }
 
@@ -482,6 +557,191 @@ impl TinyDb {
             Err(message) => Ok(Output::error(message)),
         }
     }
+
+    #[tool(
+        description = "List backup snapshots, newest first. Omit `db` to see every \
+                       database's snapshots. Admin tool.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_backups(
+        &self,
+        Parameters(Backups { db }): Parameters<Backups>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let identity = match self.identity(&ctx) {
+            Ok(id) => id,
+            Err(message) => return Ok(Output::error(message)),
+        };
+        if let Some(message) = self.backup_refusal() {
+            return Ok(Output::error(message));
+        }
+        let mut req = Request::new(OP_DB_BACKUPS);
+        // No `db` lists every database's snapshots.
+        req.db = db;
+        match self
+            .call(&identity, req, self.config.limits.read_timeout)
+            .await
+        {
+            Ok(resp) => Ok(format::backups_output(&resp.backups.unwrap_or_default()).into_result()),
+            Err(message) => Ok(Output::error(message)),
+        }
+    }
+
+    #[tool(
+        description = "Snapshot a database now: the cheapest way to make a write you are \
+                       about to run undoable. Admin tool.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn backup_database(
+        &self,
+        Parameters(Database { db }): Parameters<Database>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let identity = match self.identity(&ctx) {
+            Ok(id) => id,
+            Err(message) => return Ok(Output::error(message)),
+        };
+        if let Some(message) = self.backup_refusal() {
+            return Ok(Output::error(message));
+        }
+        let mut req = Request::new(OP_DB_BACKUP);
+        req.db = Some(db.clone());
+        match self
+            .call(&identity, req, self.config.limits.read_timeout)
+            .await
+        {
+            Ok(resp) => {
+                let info = match resp.backup {
+                    Some(info) => *info,
+                    None => return Ok(Output::error("tinydb took no snapshot")),
+                };
+                let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    format::backup_line(&info),
+                )]);
+                result.structured_content = Some(serde_json::json!({ "backup": info }));
+                Ok(result)
+            }
+            Err(message) => Ok(Output::error(message)),
+        }
+    }
+
+    #[tool(
+        description = "Replace a database with a snapshot. Irreversible: the current \
+                       contents are gone. Needs an Admin account, --allow-admin, \
+                       confirm=true and a backup id from `list_backups`.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn restore_database(
+        &self,
+        Parameters(RestoreBackup {
+            db,
+            backup,
+            confirm,
+        }): Parameters<RestoreBackup>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let identity = match self.identity(&ctx) {
+            Ok(id) => id,
+            Err(message) => return Ok(Output::error(message)),
+        };
+        if let Some(message) = self.backup_refusal() {
+            return Ok(Output::error(message));
+        }
+        if let Some(message) = self.destructive_refusal() {
+            return Ok(Output::error(message));
+        }
+        if !confirm {
+            return Ok(Output::error(format!(
+                "refusing to restore '{db}' from '{backup}': its current contents are \
+                 replaced and the change cannot be rolled back. Call again with \
+                 confirm=true if that is intended."
+            )));
+        }
+        let mut req = Request::new(OP_DB_RESTORE);
+        req.db = Some(db.clone());
+        req.backup = Some(backup.clone());
+        match self
+            .call(&identity, req, self.config.limits.write_timeout)
+            .await
+        {
+            Ok(resp) => {
+                // tinydb snapshots the current state first, so the restore is
+                // itself undoable.
+                let mut text = format!("restored '{db}' from '{backup}'");
+                let mut data = serde_json::json!({ "restored": db, "backup": backup });
+                if let Some(undo) = resp.backup {
+                    text.push_str(&format!("\nundo snapshot: {}", format::backup_line(&undo)));
+                    data["undo"] = serde_json::json!(undo);
+                }
+                let mut result =
+                    CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
+                result.structured_content = Some(data);
+                Ok(result)
+            }
+            Err(message) => Ok(Output::error(message)),
+        }
+    }
+
+    #[tool(
+        description = "Delete one backup snapshot. Irreversible. Needs an Admin account, \
+                       --allow-admin, confirm=true and a backup id from `list_backups`.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn delete_backup(
+        &self,
+        Parameters(DeleteBackup {
+            db,
+            backup,
+            confirm,
+        }): Parameters<DeleteBackup>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let identity = match self.identity(&ctx) {
+            Ok(id) => id,
+            Err(message) => return Ok(Output::error(message)),
+        };
+        if let Some(message) = self.backup_refusal() {
+            return Ok(Output::error(message));
+        }
+        if let Some(message) = self.destructive_refusal() {
+            return Ok(Output::error(message));
+        }
+        if !confirm {
+            return Ok(Output::error(format!(
+                "refusing to delete snapshot '{backup}' of '{db}': a deleted snapshot \
+                 cannot be recovered. Call again with confirm=true if that is intended."
+            )));
+        }
+        let mut req = Request::new(OP_DB_BACKUP_DELETE);
+        req.db = Some(db.clone());
+        req.backup = Some(backup.clone());
+        match self
+            .call(&identity, req, self.config.limits.write_timeout)
+            .await
+        {
+            Ok(_) => {
+                let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    format!("deleted snapshot '{backup}' of '{db}'"),
+                )]);
+                result.structured_content =
+                    Some(serde_json::json!({ "deleted": backup, "db": db }));
+                Ok(result)
+            }
+            Err(message) => Ok(Output::error(message)),
+        }
+    }
 }
 
 impl TinyDb {
@@ -508,8 +768,34 @@ impl TinyDb {
 
     fn admin_refusal(&self) -> Option<String> {
         (!self.config.gates.allow_admin).then(|| {
-            "refused: database lifecycle tools are disabled. Ask the operator to \
-             restart this server with --allow-admin (and an Admin tinydb account)."
+            "refused: database lifecycle and backup tools are disabled. Ask the \
+             operator to restart this server with --allow-admin (and an Admin tinydb \
+             account)."
+                .to_string()
+        })
+    }
+
+    /// Every backup tool is Admin-only server-side, so `--allow-admin` gates
+    /// them too; `--no-backup` drops them regardless.
+    fn backup_refusal(&self) -> Option<String> {
+        if self.config.gates.no_backup {
+            return Some(
+                "refused: this server was started with --no-backup, so no backup can be \
+                 listed, taken, restored or deleted. Ask the operator to restart it \
+                 without --no-backup."
+                    .to_string(),
+            );
+        }
+        self.admin_refusal()
+    }
+
+    /// The two backup calls that cannot be undone. Writes stay available, so
+    /// `--read-only` is not what stops these.
+    fn destructive_refusal(&self) -> Option<String> {
+        self.config.gates.no_destructive.then(|| {
+            "refused: this server was started with --no-destructive, so restore_database \
+             and delete_backup are unavailable. Writes and new backups still work; ask \
+             the operator if a restore is really needed."
                 .to_string()
         })
     }
@@ -648,7 +934,11 @@ SQLite SQL (SELECT/WITH/EXPLAIN). Always pass values in `params` instead of spli
 into the SQL text.
 
 Writes take effect immediately and cannot be undone. Use `write_batch` when several \
-statements must succeed or fail together.
+statements must succeed or fail together, and `backup_database` first when a write is \
+worth being able to undo.
+
+`list_backups`, `backup_database`, `restore_database` and `delete_backup` snapshot and \
+restore databases. The last two are irreversible and need `confirm: true`.
 
 Databases whose name starts with '#' are admin-only; names starting with '~' are read-only \
 for non-admin accounts. `list_databases` only shows what your account can open."
@@ -663,7 +953,7 @@ mod tests {
     use rmcp::{RoleClient, ServiceExt};
     use serde_json::json;
     use tinydb_client_lib::Client as RawClient;
-    use tinydb_proto_lib::{OP_LOGIN, decode_request, encode_response};
+    use tinydb_proto_lib::{BackupInfo, OP_LOGIN, decode_request, encode_response};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use crate::config::{Gates, Limits, Target};
@@ -708,6 +998,8 @@ mod tests {
         Gates {
             read_only: true,
             allow_admin: false,
+            no_backup: false,
+            no_destructive: false,
         }
     }
 
@@ -715,6 +1007,8 @@ mod tests {
         Gates {
             read_only: false,
             allow_admin: false,
+            no_backup: false,
+            no_destructive: false,
         }
     }
 
@@ -722,6 +1016,23 @@ mod tests {
         Gates {
             read_only: false,
             allow_admin: true,
+            no_backup: false,
+            no_destructive: false,
+        }
+    }
+
+    fn admin_without_backups() -> Gates {
+        Gates {
+            no_backup: true,
+            ..admin()
+        }
+    }
+
+    /// Writes and backups work, only the two irreversible calls refuse.
+    fn admin_without_destruction() -> Gates {
+        Gates {
+            no_destructive: true,
+            ..admin()
         }
     }
 
@@ -892,6 +1203,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for want in [
             "server_status",
+            "server_stats",
             "list_databases",
             "list_tables",
             "describe_table",
@@ -900,6 +1212,10 @@ mod tests {
             "write_batch",
             "create_database",
             "drop_database",
+            "list_backups",
+            "backup_database",
+            "restore_database",
+            "delete_backup",
         ] {
             assert!(names.contains(&want), "missing tool {want} in {names:?}");
         }
@@ -987,6 +1303,238 @@ mod tests {
         assert_eq!(seen.last().unwrap().op, OP_DB_CREATE);
     }
 
+    // --- backups ----------------------------------------------------------
+
+    fn snapshot(id: &str, db: &str, bytes: u64) -> BackupInfo {
+        BackupInfo {
+            id: id.into(),
+            db: db.into(),
+            bytes,
+            created_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn backup_tool_calls() -> Vec<(&'static str, Value)> {
+        vec![
+            ("list_backups", json!({})),
+            ("backup_database", json!({"db": "shop"})),
+            (
+                "restore_database",
+                json!({"db": "shop", "backup": "b1", "confirm": true}),
+            ),
+            (
+                "delete_backup",
+                json!({"db": "shop", "backup": "b1", "confirm": true}),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn backup_tools_refuse_without_the_admin_flag() {
+        let harness = Harness::new(writable(), vec![]).await;
+        for (name, args) in backup_tool_calls() {
+            let result = harness.call(name, args).await;
+            assert!(failed(&result), "{name} should refuse");
+            assert!(
+                text(&result).contains("--allow-admin"),
+                "{name}: {}",
+                text(&result)
+            );
+        }
+        assert!(harness.tinydb_saw().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_backup_refuses_every_backup_tool() {
+        let harness = Harness::new(admin_without_backups(), vec![]).await;
+        for (name, args) in backup_tool_calls() {
+            let result = harness.call(name, args).await;
+            assert!(failed(&result), "{name} should refuse");
+            assert!(
+                text(&result).contains("--no-backup"),
+                "{name}: {}",
+                text(&result)
+            );
+        }
+        // Not even the admin tools went away.
+        assert!(harness.tinydb_saw().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_destructive_keeps_writes_and_new_backups() {
+        let mut write = Response::ok(0);
+        write.rows_affected = Some(1);
+        let mut created = Response::ok(0);
+        created.backup = Some(Box::new(snapshot("snap-1", "shop", 4096)));
+        let harness = Harness::new(admin_without_destruction(), vec![write, created]).await;
+
+        let wrote = harness
+            .call("write_query", json!({"db": "shop", "sql": "DELETE FROM t"}))
+            .await;
+        assert!(!failed(&wrote), "{}", text(&wrote));
+
+        let backed = harness.call("backup_database", json!({"db": "shop"})).await;
+        assert!(!failed(&backed), "{}", text(&backed));
+
+        for (name, args) in [
+            (
+                "restore_database",
+                json!({"db": "shop", "backup": "snap-1", "confirm": true}),
+            ),
+            (
+                "delete_backup",
+                json!({"db": "shop", "backup": "snap-1", "confirm": true}),
+            ),
+        ] {
+            let result = harness.call(name, args).await;
+            assert!(failed(&result), "{name} should refuse");
+            assert!(
+                text(&result).contains("--no-destructive"),
+                "{name}: {}",
+                text(&result)
+            );
+        }
+
+        let seen = harness.tinydb_saw().await;
+        let ops: Vec<&str> = seen.iter().map(|r| r.op.as_str()).collect();
+        assert!(ops.contains(&OP_WRITE), "{ops:?}");
+        assert!(ops.contains(&OP_DB_BACKUP), "{ops:?}");
+        assert!(!ops.contains(&OP_DB_RESTORE), "{ops:?}");
+        assert!(!ops.contains(&OP_DB_BACKUP_DELETE), "{ops:?}");
+    }
+
+    #[tokio::test]
+    async fn backup_database_reports_the_new_snapshot() {
+        let mut ok = Response::ok(0);
+        ok.backup = Some(Box::new(snapshot("snap-1", "shop", 4096)));
+        let harness = Harness::new(admin(), vec![ok]).await;
+        let result = harness.call("backup_database", json!({"db": "shop"})).await;
+        assert!(!failed(&result), "{}", text(&result));
+        assert!(
+            text(&result).contains("snap-1") && text(&result).contains("4096 bytes"),
+            "{}",
+            text(&result)
+        );
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["backup"]["id"], json!("snap-1"));
+        assert_eq!(harness.tinydb_saw().await.last().unwrap().op, OP_DB_BACKUP);
+    }
+
+    #[tokio::test]
+    async fn list_backups_can_ask_for_every_database() {
+        let mut ok = Response::ok(0);
+        ok.backups = Some(vec![
+            snapshot("snap-2", "shop", 10),
+            snapshot("snap-1", "shop", 20),
+        ]);
+        let harness = Harness::new(admin(), vec![ok]).await;
+        let result = harness.call("list_backups", json!({})).await;
+        assert!(!failed(&result), "{}", text(&result));
+        assert!(text(&result).contains("(2 backups)"), "{}", text(&result));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["backups"].as_array().unwrap().len(), 2);
+        assert_eq!(structured["backups"][0]["id"], json!("snap-2"));
+
+        let seen = harness.tinydb_saw().await;
+        let list = seen.iter().find(|r| r.op == OP_DB_BACKUPS).unwrap();
+        assert!(list.db.is_none(), "no db asks for every database");
+    }
+
+    #[tokio::test]
+    async fn list_backups_narrows_to_one_database() {
+        let mut ok = Response::ok(0);
+        ok.backups = Some(vec![]);
+        let harness = Harness::new(admin(), vec![ok]).await;
+        let result = harness.call("list_backups", json!({"db": "shop"})).await;
+        assert!(!failed(&result), "{}", text(&result));
+        assert!(text(&result).contains("(no backups)"), "{}", text(&result));
+        let seen = harness.tinydb_saw().await;
+        assert_eq!(seen.last().unwrap().db.as_deref(), Some("shop"));
+    }
+
+    #[tokio::test]
+    async fn restore_and_delete_require_confirmation() {
+        let harness = Harness::new(admin(), vec![]).await;
+        for (name, args) in [
+            (
+                "restore_database",
+                json!({"db": "shop", "backup": "snap-1", "confirm": false}),
+            ),
+            (
+                "delete_backup",
+                json!({"db": "shop", "backup": "snap-1", "confirm": false}),
+            ),
+        ] {
+            let result = harness.call(name, args).await;
+            assert!(failed(&result), "{name} should refuse");
+            assert!(
+                text(&result).contains("confirm=true"),
+                "{name}: {}",
+                text(&result)
+            );
+        }
+        assert!(harness.tinydb_saw().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_reports_the_undo_snapshot_it_sends_and_gets_back() {
+        let mut ok = Response::ok(0);
+        ok.backup = Some(Box::new(snapshot("undo-1", "shop", 8)));
+        let harness = Harness::new(admin(), vec![ok]).await;
+        let result = harness
+            .call(
+                "restore_database",
+                json!({"db": "shop", "backup": "snap-1", "confirm": true}),
+            )
+            .await;
+        assert!(!failed(&result), "{}", text(&result));
+        let body = text(&result);
+        assert!(body.contains("restored 'shop' from 'snap-1'"), "{body}");
+        assert!(body.contains("undo snapshot: shop  undo-1"), "{body}");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["undo"]["id"], json!("undo-1"));
+
+        let seen = harness.tinydb_saw().await;
+        let restore = seen.iter().find(|r| r.op == OP_DB_RESTORE).unwrap();
+        assert_eq!(restore.backup.as_deref(), Some("snap-1"));
+        assert_eq!(restore.db.as_deref(), Some("shop"));
+    }
+
+    #[tokio::test]
+    async fn delete_backup_sends_db_backup_delete() {
+        let harness = Harness::new(admin(), vec![Response::ok(0)]).await;
+        let result = harness
+            .call(
+                "delete_backup",
+                json!({"db": "shop", "backup": "snap-1", "confirm": true}),
+            )
+            .await;
+        assert!(!failed(&result), "{}", text(&result));
+        assert!(
+            text(&result).contains("deleted snapshot 'snap-1' of 'shop'"),
+            "{}",
+            text(&result)
+        );
+        let seen = harness.tinydb_saw().await;
+        let delete = seen.iter().find(|r| r.op == OP_DB_BACKUP_DELETE).unwrap();
+        assert_eq!(delete.backup.as_deref(), Some("snap-1"));
+    }
+
+    // --- stats ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn server_stats_returns_the_counters() {
+        let mut ok = Response::ok(0);
+        ok.stats = Some(json!({"reads": {"total": 3, "errors": 1}}));
+        let harness = Harness::new(writable(), vec![ok]).await;
+        let result = harness.call("server_stats", json!({})).await;
+        assert!(!failed(&result), "{}", text(&result));
+        assert!(text(&result).contains("\"total\": 3"), "{}", text(&result));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["reads"]["total"], json!(3));
+        assert_eq!(structured["reads"]["errors"], json!(1));
+    }
+
     // --- reads ------------------------------------------------------------
 
     #[tokio::test]
@@ -1003,6 +1551,33 @@ mod tests {
             body.contains("write_query and write_batch will refuse"),
             "{body}"
         );
+        assert!(body.contains("backup tools: true"), "{body}");
+        assert!(body.contains("destructive tools: true"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn server_status_names_the_backup_and_destructive_gates() {
+        let mut ok = Response::ok(0);
+        ok.stats = Some(json!({}));
+        let harness = Harness::new(admin_without_destruction(), vec![ok]).await;
+        let result = harness.call("server_status", json!({})).await;
+        let body = text(&result);
+        assert!(body.contains("backup tools: true"), "{body}");
+        assert!(body.contains("destructive tools: false"), "{body}");
+        assert!(
+            body.contains("restore_database and delete_backup will refuse"),
+            "{body}"
+        );
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["destructive_tools"], json!(false));
+
+        let mut ok = Response::ok(0);
+        ok.stats = Some(json!({}));
+        let harness = Harness::new(admin_without_backups(), vec![ok]).await;
+        let result = harness.call("server_status", json!({})).await;
+        let body = text(&result);
+        assert!(body.contains("backup tools: false"), "{body}");
+        assert!(body.contains("every backup tool will refuse"), "{body}");
     }
 
     #[tokio::test]

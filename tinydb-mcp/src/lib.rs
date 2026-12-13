@@ -61,10 +61,13 @@ async fn serve_stdio(server: TinyDb) -> anyhow::Result<()> {
 fn startup_banner(server: &TinyDb) -> String {
     let gates = server.gates();
     format!(
-        "tinydb-mcp {}: stdio transport, read_only={}, allow_admin={}\n",
+        "tinydb-mcp {}: stdio transport, read_only={}, allow_admin={}, \
+         no_backup={}, no_destructive={}\n",
         env!("CARGO_PKG_VERSION"),
         gates.read_only,
-        gates.allow_admin
+        gates.allow_admin,
+        gates.no_backup,
+        gates.no_destructive
     )
 }
 
@@ -101,6 +104,8 @@ mod tests {
         Gates {
             read_only,
             allow_admin,
+            no_backup: false,
+            no_destructive: false,
         }
     }
 
