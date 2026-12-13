@@ -50,3 +50,50 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
       - run: cargo test --workspace ${{ matrix.flags }} --locked
+
+  docker:
+    name: docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: tinydb:ci
+          cache-from: type=gha,scope=docker
+          cache-to: type=gha,mode=max,scope=docker
+      # The image only proves itself when both processes come up: tinydb writes
+      # its certificate, the entrypoint starts tinydb-mcp against it, and a tool
+      # call round-trips through tinydb's TLS.
+      - name: smoke test
+        run: |
+          set -euo pipefail
+          docker run -d --name tinydb -p 4777:4777 -p 8765:8765 \
+            -e TINYDB_BOOTSTRAP_ADMIN=admin:admin tinydb:ci
+          for _ in $(seq 1 60); do
+            [[ "$(docker inspect -f '{{.State.Health.Status}}' tinydb)" == healthy ]] && break
+            [[ "$(docker inspect -f '{{.State.Running}}' tinydb)" == true ]] \
+              || { echo "container exited"; docker logs tinydb; exit 1; }
+            sleep 2
+          done
+
+          # 403 on a bare GET means the default localhost Host allow-list is in
+          # force; the POSTs below send the public Host from TINYDB_MCP_PUBLIC_URL.
+          host=localhost
+          curl -sS -o /dev/null -w '%{http_code}\n' -X POST "http://$host:8765/mcp" \
+            -H 'content-type: application/json' \
+            -H 'accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                   "protocolVersion":"2025-06-18","capabilities":{},
+                   "clientInfo":{"name":"ci","version":"0"}}}' | grep -qx 200
+
+          curl -sS -X POST "http://$host:8765/mcp" \
+            -H 'authorization: Bearer admin:admin' \
+            -H 'content-type: application/json' \
+            -H 'accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                   "name":"server_status","arguments":{}}}' | grep -q 'user: admin'
+      - if: always()
+        run: docker logs tinydb || true
