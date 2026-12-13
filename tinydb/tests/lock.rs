@@ -39,7 +39,7 @@ fn a_root_that_does_not_exist_cannot_be_locked() {
 fn lock_file_holds_the_pid() {
     let root = temp_root("pid");
     let _lock = RootLock::acquire(&root).unwrap();
-    let text = std::fs::read_to_string(root.join(".lock")).unwrap();
+    let text = std::fs::read_to_string(root.join(".lock.pid")).unwrap();
     assert_eq!(text.trim(), std::process::id().to_string());
     let _ = std::fs::remove_dir_all(&root);
 }

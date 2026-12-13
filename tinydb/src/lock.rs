@@ -8,7 +8,6 @@
 //! crash never leaves a stale lock behind.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 
 /// Held for the life of the process; dropping it releases the lock.
@@ -38,9 +37,15 @@ impl RootLock {
             LockError::Io(e) => anyhow::anyhow!("flock {}: {e}", path.display()),
         })?;
         let _ = crate::paths::restrict(&path, 0o600);
-        // Diagnostic only: which process holds the lock.
-        let _ = file.set_len(0);
-        let _ = (&file).write_all(format!("{}\n", std::process::id()).as_bytes());
+        // Diagnostic only: which process holds the lock. Kept beside `.lock`
+        // rather than inside it: the lock is mandatory on Windows, so no other
+        // handle — a reader's included — can even read the bytes it covers.
+        // Written only once the lock is held, so it is meaningful exactly when
+        // it is there to describe.
+        let owner = root.join(".lock.pid");
+        if std::fs::write(&owner, format!("{}\n", std::process::id())).is_ok() {
+            let _ = crate::paths::restrict(&owner, 0o600);
+        }
         Ok(Self { _file: file })
     }
 }
