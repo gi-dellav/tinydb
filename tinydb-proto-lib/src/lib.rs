@@ -13,6 +13,7 @@ use serde_json::Value;
 
 /// Op names understood by the server. Both sides match on these.
 pub const OP_LOGIN: &str = "login";
+pub const OP_PASSWD: &str = "passwd";
 pub const OP_READ: &str = "read";
 pub const OP_WRITE: &str = "write";
 pub const OP_WRITE_BATCH: &str = "write_batch";
@@ -48,6 +49,10 @@ pub struct Request {
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// `passwd` payload: the new password. `password` above holds the current
+    /// one when a Standard account changes its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +79,7 @@ impl Request {
             op: op.to_string(),
             username: None,
             password: None,
+            new_password: None,
             db: None,
             sql: None,
             params: None,

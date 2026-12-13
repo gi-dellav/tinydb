@@ -137,6 +137,26 @@ pub fn create_user_direct(
     Ok(())
 }
 
+/// Replace a user's password (bootstrap reset, run as the server account).
+/// Fails when the name is unknown, so a typo never looks like a success.
+pub fn set_password_direct(
+    users_db: &std::path::Path,
+    config: &DbConfig,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<()> {
+    let conn = open_users_db(users_db, config)?;
+    let hash = hash_password(password)?;
+    let changed = conn.execute(
+        "UPDATE users SET password_hash = ?1 WHERE username = ?2",
+        rusqlite::params![hash, username],
+    )?;
+    if changed == 0 {
+        anyhow::bail!("no such user '{username}'");
+    }
+    Ok(())
+}
+
 /// Generate a random alphanumeric password for bootstrap.
 pub fn random_password(len: usize) -> String {
     use rand::RngExt;
@@ -148,4 +168,44 @@ pub fn random_password(len: usize) -> String {
             ALPHABET[i] as char
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "tinydb-users-{}-{tag}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ))
+    }
+
+    #[test]
+    fn set_password_direct_replaces_the_hash() {
+        let path = temp_db("set");
+        let config = DbConfig::default();
+        create_user_direct(&path, &config, "bob", "first-password", Role::Standard).unwrap();
+        assert!(verify_login(&path, "bob", "first-password").is_some());
+
+        set_password_direct(&path, &config, "bob", "second-password").unwrap();
+        assert!(verify_login(&path, "bob", "first-password").is_none());
+        assert_eq!(
+            verify_login(&path, "bob", "second-password"),
+            Some(Role::Standard),
+            "the role survives a reset"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_password_direct_refuses_an_unknown_user() {
+        let path = temp_db("unknown");
+        let config = DbConfig::default();
+        create_user_direct(&path, &config, "bob", "first-password", Role::Standard).unwrap();
+        let err = set_password_direct(&path, &config, "ghost", "second-password").unwrap_err();
+        assert!(err.to_string().contains("no such user"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
 }

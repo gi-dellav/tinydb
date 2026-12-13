@@ -98,6 +98,10 @@ pub struct BackupConfig {
     pub timeout_ms: u64,
     /// Run `PRAGMA quick_check` on a snapshot before publishing it.
     pub verify: bool,
+    /// Snapshot every database this often, in seconds (0 = manual only).
+    pub every_s: u64,
+    /// Shell command run after snapshots are taken; `{dir}` is the backups dir.
+    pub upload_cmd: Option<String>,
 }
 
 impl Default for BackupConfig {
@@ -107,6 +111,8 @@ impl Default for BackupConfig {
             keep: 10,
             timeout_ms: 300_000,
             verify: true,
+            every_s: 3_600,
+            upload_cmd: None,
         }
     }
 }

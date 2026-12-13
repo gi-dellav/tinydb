@@ -16,6 +16,8 @@ pub mod dbadmin;
 pub mod file_config;
 pub mod lock;
 pub mod paths;
+#[cfg(feature = "backup")]
+pub mod schedule;
 pub mod server;
 pub mod stats;
 pub mod throttle;

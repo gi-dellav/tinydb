@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tinydb_proto_lib::{
     OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
-    OP_DB_RESTORE, OP_LOGIN, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request, Response,
-    decode_request, encode_response,
+    OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request,
+    Response, decode_request, encode_response,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -192,6 +192,7 @@ async fn handle_connection(
 async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> Response {
     match req.op.as_str() {
         OP_LOGIN => op_login(req, session, state).await,
+        OP_PASSWD => op_passwd(req, session, state).await,
         OP_READ => op_read(req, session, state).await,
         OP_WRITE => op_write(req, session, state).await,
         OP_WRITE_BATCH => op_write_batch(req, session, state).await,
@@ -215,7 +216,7 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
         other => Response::err(
             req.id,
             format!(
-                "unknown op '{other}' (want login|read|write|write_batch|stats|\
+                "unknown op '{other}' (want login|passwd|read|write|write_batch|stats|\
                   db_list|db_create|db_drop|db_backup|db_backups|db_backup_delete|db_restore)"
             ),
         ),
@@ -258,6 +259,103 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
         r.role = Some(role.as_str().to_string());
         r
     })
+}
+
+/// Shortest password the server stores, so a reset cannot leave a one-character
+/// secret behind.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Change a password: the one op that lets a Standard account write to the
+/// Admin-only `#users` database.
+///
+/// Two shapes, one op:
+/// - a Standard account changes **its own** and proves the current one
+///   (`password`), because `write` on `#users` is refused for it;
+/// - an Admin may set **anyone's** (including its own) without the old one: it
+///   can already rewrite `#users` directly, so demanding proof here would only
+///   add a way to lock itself out.
+///
+/// Deliberately bypasses `check_access`: that Admin-only gate on `#users` is
+/// exactly what blocks self-service.
+async fn op_passwd(req: Request, session: &Session, state: &ServerState) -> Response {
+    let (caller, role) = match (&session.username, session.role) {
+        (Some(username), Some(role)) => (username.clone(), role),
+        _ => return Response::err(req.id, "not authenticated: call login first"),
+    };
+    let Some(new_password) = req.new_password else {
+        return Response::err(req.id, "passwd requires new_password");
+    };
+    if new_password.len() < MIN_PASSWORD_LEN {
+        return Response::err(
+            req.id,
+            format!("password must be at least {MIN_PASSWORD_LEN} characters"),
+        );
+    }
+    let target = req.username.clone().unwrap_or_else(|| caller.clone());
+    let must_prove = !role.is_admin();
+    if must_prove && target != caller {
+        return Response::err(
+            req.id,
+            "forbidden: only Admin can change another user's password",
+        );
+    }
+    if must_prove && req.password.is_none() {
+        return Response::err(req.id, "passwd requires password (the current one)");
+    }
+    // Re-typing the current password is a login attempt: same throttle, checked
+    // before the hash so a locked-out name costs nothing.
+    if must_prove && let Some(wait) = state.login_throttle.check(&caller) {
+        return Response::err(
+            req.id,
+            format!(
+                "too many failed logins: retry in {}s",
+                wait.as_secs().max(1)
+            ),
+        );
+    }
+
+    let id = req.id;
+    let (users_db, current) = (state.paths.users_db.clone(), req.password.clone());
+    let user = caller.clone();
+    // Verify the old password and hash the new one in ONE blocking hop: argon2
+    // costs 50-200ms each, and the executor must not carry that.
+    let prepared = run_blocking("passwd", id, move || -> anyhow::Result<Option<String>> {
+        if must_prove
+            && users::verify_login(&users_db, &user, &current.unwrap_or_default()).is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(users::hash_password(&new_password)?))
+    })
+    .await;
+    let hash = match prepared {
+        Ok(Ok(Some(hash))) => {
+            state.login_throttle.success(&caller);
+            hash
+        }
+        Ok(Ok(None)) => {
+            state.login_throttle.failure(&caller);
+            return Response::err(id, "invalid credentials");
+        }
+        Ok(Err(e)) => return Response::err(id, format!("{e:#}")),
+        Err(resp) => return resp,
+    };
+
+    // The hash is computed above, so this write carries no plaintext and needs
+    // no SQL helper: `#users` only ever sees a PHC string.
+    match state
+        .writes
+        .submit(
+            "#users",
+            "UPDATE users SET password_hash = ?1 WHERE username = ?2".to_string(),
+            vec![serde_json::json!(hash), serde_json::json!(target)],
+        )
+        .await
+    {
+        Ok(w) if w.rows_affected == 1 => Response::ok(id),
+        Ok(_) => Response::err(id, format!("no such user '{target}'")),
+        Err(e) => Response::err(id, format!("{e:#}")),
+    }
 }
 
 /// Run blocking (SQLite, argon2, filesystem) work off the async executor. A

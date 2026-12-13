@@ -256,7 +256,8 @@ mod e2e {
     use tinydb::users;
     use tinydb_proto_lib::{
         OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
-        OP_DB_RESTORE, OP_LOGIN, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, encode_request,
+        OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH,
+        encode_request,
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
@@ -449,6 +450,7 @@ mod e2e {
             OP_DB_BACKUPS,
             OP_DB_BACKUP_DELETE,
             OP_DB_RESTORE,
+            OP_PASSWD,
         ] {
             assert!(
                 err_text(&c.send(req(op)).await).contains("not authenticated"),
@@ -723,5 +725,100 @@ mod e2e {
         let mut line = String::new();
         assert_eq!(c.reader.read_line(&mut line).await.unwrap_or(0), 0);
         let _ = h.paths;
+    }
+
+    fn passwd(target: Option<&str>, current: Option<&str>, new: &str) -> Request {
+        let mut r = req(OP_PASSWD);
+        r.username = target.map(str::to_string);
+        r.password = current.map(str::to_string);
+        r.new_password = Some(new.to_string());
+        r
+    }
+
+    #[tokio::test]
+    async fn a_standard_account_changes_its_own_password() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut c = h.connect().await;
+        assert!(c.send(login("bob", "pw")).await.ok);
+
+        // The current password is required, checked, and the new one is long
+        // enough to be worth storing.
+        let msg = err_text(&c.send(passwd(None, None, "another-password")).await);
+        assert!(msg.contains("the current one"), "{msg}");
+        let msg = err_text(
+            &c.send(passwd(None, Some("wrong"), "another-password"))
+                .await,
+        );
+        assert!(msg.contains("invalid credentials"), "{msg}");
+        let msg = err_text(&c.send(passwd(None, Some("pw"), "short")).await);
+        assert!(msg.contains("at least 8"), "{msg}");
+
+        // #users stays Admin-only for everyone else: passwd is the one way a
+        // Standard account may write there.
+        let msg = err_text(
+            &c.send(write_req(
+                "#users",
+                "DELETE FROM users WHERE username = 'bob'",
+            ))
+            .await,
+        );
+        assert!(msg.contains("admin-only"), "{msg}");
+
+        assert!(
+            c.send(passwd(None, Some("pw"), "another-password"))
+                .await
+                .ok
+        );
+        assert!(err_text(&c.send(login("bob", "pw")).await).contains("invalid credentials"));
+        assert!(c.send(login("bob", "another-password")).await.ok);
+
+        // Another user's password is out of reach, even with the right own one.
+        let msg = err_text(
+            &c.send(passwd(Some("root"), Some("another-password"), "hijack-pw"))
+                .await,
+        );
+        assert!(msg.contains("only Admin"), "{msg}");
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_admin_resets_any_password_without_the_old_one() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut c = h.connect().await;
+        assert!(c.send(login("root", "pw")).await.ok);
+
+        // An Admin can already rewrite #users, so no old password is demanded.
+        assert!(c.send(passwd(Some("bob"), None, "reset-by-admin")).await.ok);
+        let msg = err_text(&c.send(passwd(Some("ghost"), None, "reset-by-admin")).await);
+        assert!(msg.contains("no such user"), "{msg}");
+        // ...including for itself, so a forgotten admin password is fixable
+        // without stopping the server (see also `--reset-password`).
+        assert!(c.send(passwd(None, None, "root-new-password")).await.ok);
+
+        let mut bob = h.connect().await;
+        assert!(err_text(&bob.send(login("bob", "pw")).await).contains("invalid credentials"));
+        let ok = bob.send(login("bob", "reset-by-admin")).await;
+        assert!(ok.ok);
+        assert_eq!(ok.role.as_deref(), Some("Standard"));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_throttled_account_cannot_brute_force_its_own_password() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut c = h.connect().await;
+        assert!(c.send(login("bob", "pw")).await.ok);
+        for _ in 0..4 {
+            let msg = err_text(
+                &c.send(passwd(None, Some("guess"), "another-password"))
+                    .await,
+            );
+            assert!(msg.contains("invalid credentials"), "{msg}");
+        }
+        // Guessing is a login attempt: the same backoff applies, checked
+        // before argon2 runs — even the right password waits now.
+        let msg = err_text(&c.send(passwd(None, Some("pw"), "another-password")).await);
+        assert!(msg.contains("too many failed logins"), "{msg}");
+        h.stop().await;
     }
 }

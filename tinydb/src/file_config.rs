@@ -59,6 +59,12 @@ pub struct BackupSection {
     /// `PRAGMA quick_check` each snapshot before publishing it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<bool>,
+    /// Seconds between automatic snapshots of every database (0 = manual only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every_s: Option<u64>,
+    /// Shell command run after a round of snapshots; `{dir}` = backups dir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_cmd: Option<String>,
 }
 
 /// Where the server listens and which certificate it serves.
@@ -192,6 +198,12 @@ impl FileConfig {
         if let Some(v) = self.backup.verify {
             cfg.verify = v;
         }
+        if let Some(v) = self.backup.every_s {
+            cfg.every_s = v;
+        }
+        if let Some(v) = &self.backup.upload_cmd {
+            cfg.upload_cmd = Some(v.clone());
+        }
     }
 
     pub fn port(&self) -> Option<u16> {
@@ -256,6 +268,8 @@ impl FileConfig {
                 keep: Some(backup.keep),
                 timeout_ms: Some(backup.timeout_ms),
                 verify: Some(backup.verify),
+                every_s: Some(backup.every_s),
+                upload_cmd: backup.upload_cmd.clone(),
             },
         }
     }

@@ -471,6 +471,46 @@ mod backup {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_scheduled_round_snapshots_each_database_once() {
+        let root = temp_root("schedule");
+        let (admin, _writes, _reads) = with_backups(root.clone());
+        admin.create("shop").unwrap();
+        let paths = TinyPaths::from_root(root.clone());
+        // The server always creates users.db before the scheduler starts.
+        tinydb::users::create_user_direct(
+            &paths.users_db,
+            &DbConfig::default(),
+            "root",
+            "pw",
+            tinydb::users::Role::Admin,
+        )
+        .unwrap();
+        let config = BackupConfig {
+            every_s: 3_600,
+            ..BackupConfig::default()
+        };
+        let every_ms = tinydb::schedule::interval_ms(&config).unwrap();
+
+        // Nothing has been snapshotted yet, so every database is due — the
+        // users DB included (its snapshots carry password hashes).
+        assert_eq!(
+            tinydb::schedule::run_once(&admin, &paths, &config, every_ms),
+            2
+        );
+        assert_eq!(admin.backups_of(Some("shop")).unwrap().len(), 1);
+        assert_eq!(admin.backups_of(Some("#users")).unwrap().len(), 1);
+
+        // A second round inside the window finds nothing due, so a restart or
+        // an extra tick never piles up snapshots.
+        assert_eq!(
+            tinydb::schedule::run_once(&admin, &paths, &config, every_ms),
+            0
+        );
+        assert_eq!(admin.backups_of(Some("shop")).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn backup_of_a_missing_database_is_an_error() {
         let root = temp_root("backup-missing");

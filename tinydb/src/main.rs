@@ -13,6 +13,8 @@ use tinydb::db::{ReadPool, WriteRegistry};
 use tinydb::dbadmin::DbAdmin;
 use tinydb::file_config::FileConfig;
 use tinydb::paths::TinyPaths;
+#[cfg(feature = "backup")]
+use tinydb::schedule;
 use tinydb::server::{ServerState, serve};
 use tinydb::stats::Stats;
 use tinydb::throttle::LoginThrottle;
@@ -47,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut o = Overrides::default();
     let mut bootstrap: Option<String> = None;
+    let mut reset_password: Option<String> = None;
     let mut regen_cert = false;
     let mut config_path: Option<PathBuf> = None;
     let mut no_config = false;
@@ -64,6 +67,9 @@ async fn main() -> anyhow::Result<()> {
             "--key" => o.key = Some(value(&mut args, "--key")?),
             "--regen-cert" => regen_cert = true,
             "--bootstrap-admin" => bootstrap = Some(value(&mut args, "--bootstrap-admin")?),
+            "--reset-password" => {
+                reset_password = Some(value(&mut args, "--reset-password")?);
+            }
             "--sync-full" => o.sync_full = Some(true),
             // WAL + NORMAL: the fsync-free commit most deployments want.
             "--sync-normal" => o.sync_full = Some(false),
@@ -220,6 +226,18 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // `--reset-password USER:NEWPASS` is the way back in after a forgotten
+    // admin password (bootstrap only fires on an empty table). It runs as the
+    // server account, which already owns `users.db`.
+    if let Some(spec) = reset_password {
+        let (user, password) = spec
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("--reset-password wants USER:NEWPASS"))?;
+        users::set_password_direct(&paths.users_db, &config, user, password)?;
+        println!();
+        kv("password reset", &format!("user '{user}' updated"));
+    }
+
     let tls_config = tls::load_or_generate(&paths, regen_cert)?;
     let acceptor = tls::acceptor(tls_config);
     let fingerprint = tls::cert_fingerprint(&paths)?;
@@ -236,10 +254,17 @@ async fn main() -> anyhow::Result<()> {
         paths.clone(),
         backup_cfg.clone(),
     )));
+    let admin = Arc::new(admin);
+
+    // Automatic snapshots run in-process: the root lock already guarantees one
+    // server per data root, so nothing else can snapshot the same files.
+    #[cfg(feature = "backup")]
+    let _backup_task = schedule::spawn(admin.clone(), paths.clone(), backup_cfg.clone());
+
     let state = ServerState {
         writes: writes.clone(),
         reads: reads.clone(),
-        admin: Arc::new(admin),
+        admin: admin.clone(),
         paths: paths.clone(),
         stats,
         config: config.clone(),
@@ -311,6 +336,23 @@ async fn main() -> anyhow::Result<()> {
             )
         } else {
             "off ([backup] enabled = false)".to_string()
+        },
+    );
+    #[cfg(feature = "backup")]
+    kv(
+        "backup every",
+        &match schedule::interval_ms(&backup_cfg) {
+            None if !backup_cfg.enabled => "off (backups disabled)".to_string(),
+            None => "off (manual only)".to_string(),
+            Some(ms) => format!("{}s", ms / 1000),
+        },
+    );
+    #[cfg(feature = "backup")]
+    kv(
+        "backup upload",
+        &match &backup_cfg.upload_cmd {
+            Some(cmd) => cmd.clone(),
+            None => "(not configured)".to_string(),
         },
     );
     println!();

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tinydb_client_lib::Client;
 use tinydb_client_lib::pinned::{self, PinnedCert};
 use tinydb_client_lib::store::{DEFAULT_PORT, Profile, Store};
-use tinydb_proto_lib::{OP_READ, OP_WRITE, Response};
+use tinydb_proto_lib::{OP_PASSWD, OP_READ, OP_WRITE, Request, Response};
 
 /// tinydb command-line client.
 ///
@@ -140,6 +140,17 @@ enum UsersCommand {
     Add(AddUserArgs),
     /// Remove a user.
     Remove { username: String },
+    /// Change a password: your own (Standard or Admin), or another user's (Admin).
+    Passwd(PasswdArgs),
+}
+
+#[derive(Debug, Args)]
+struct PasswdArgs {
+    /// User whose password to change (Admin only). Omit for your own.
+    username: Option<String>,
+    /// New password (or env TINYDB_NEW_PASS, else prompt).
+    #[arg(long, env = "TINYDB_NEW_PASS")]
+    new_password: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -289,7 +300,7 @@ async fn main() -> anyhow::Result<()> {
     let as_json = cli.json;
     let command = cli.command;
     let mut out = std::io::stdout();
-    let result = execute(&mut client, command, as_json, &mut out).await;
+    let result = execute(&mut client, command, as_json, &target.password, &mut out).await;
     // Best-effort TLS close_notify so the server sees a clean disconnect
     // instead of "peer closed connection without sending TLS close_notify".
     if let Err(e) = client.close().await {
@@ -671,6 +682,7 @@ async fn execute<S, W>(
     client: &mut Client<S>,
     command: Command,
     as_json: bool,
+    password: &str,
     out: &mut W,
 ) -> anyhow::Result<()>
 where
@@ -831,6 +843,30 @@ where
                 print_write(&resp, as_json, out)?;
                 if !as_json {
                     writeln!(out, "user '{}' created with role {}", a.username, a.role)?;
+                }
+            }
+            UsersCommand::Passwd(p) => {
+                let mut req = Request::new(OP_PASSWD);
+                if let Some(username) = p.username {
+                    req.username = Some(username);
+                }
+                // The login password proves a self-service change to the
+                // server; an Admin reset ignores it, so sending it is never
+                // wrong. Nothing is prompted for that the client already has.
+                req.password = Some(password.to_string());
+                req.new_password = Some(
+                    p.new_password
+                        .unwrap_or_else(|| prompt_password("new password: ")),
+                );
+                let who = req
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| "your account".to_string());
+                let resp = client.send(req).await?;
+                if as_json {
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+                } else {
+                    writeln!(out, "password changed for {who}")?;
                 }
             }
             UsersCommand::Remove { username } => {
@@ -1131,6 +1167,9 @@ fn prompt_password(prompt: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The login password the scripted client "typed".
+    const SELF_PW: &str = "old-pw";
+
     #[test]
     fn splits_host_and_port() {
         assert_eq!(
@@ -1282,7 +1321,7 @@ mod tests {
     ) -> (anyhow::Result<()>, String, Vec<Request>) {
         let (mut client, seen) = script(replies);
         let mut out = Vec::new();
-        let result = execute(&mut client, command, as_json, &mut out).await;
+        let result = execute(&mut client, command, as_json, SELF_PW, &mut out).await;
         // Every answered request was recorded before its reply was written, so
         // no waiting is needed here.
         let seen = std::mem::take(&mut *seen.lock().unwrap());
@@ -1723,6 +1762,41 @@ mod tests {
         let (result, out, _) = run(remove(), false, vec![ok]).await;
         result.unwrap();
         assert_eq!(out, "no such user 'bob'\n");
+    }
+
+    #[tokio::test]
+    async fn users_passwd_sends_the_current_and_the_new_password() {
+        let command = Command::Users(UsersArgs {
+            command: UsersCommand::Passwd(PasswdArgs {
+                username: None,
+                new_password: Some("n3w-password".into()),
+            }),
+        });
+        let (result, out, seen) = run(command, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "password changed for your account\n");
+        assert_eq!(seen[0].op, OP_PASSWD);
+        assert!(
+            seen[0].username.is_none(),
+            "no target means the caller's own account"
+        );
+        assert_eq!(seen[0].password.as_deref(), Some(SELF_PW));
+        assert_eq!(seen[0].new_password.as_deref(), Some("n3w-password"));
+        assert!(seen[0].sql.is_none(), "passwd carries no SQL text");
+    }
+
+    #[tokio::test]
+    async fn users_passwd_names_another_user_for_an_admin_reset() {
+        let command = Command::Users(UsersArgs {
+            command: UsersCommand::Passwd(PasswdArgs {
+                username: Some("bob".into()),
+                new_password: Some("n3w-password".into()),
+            }),
+        });
+        let (result, out, seen) = run(command, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "password changed for bob\n");
+        assert_eq!(seen[0].username.as_deref(), Some("bob"));
     }
 
     #[tokio::test]
