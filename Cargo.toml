@@ -1,5 +1,7 @@
 [workspace]
 members = ["tinydb", "tinydb-cli", "tinydb-client-lib", "tinydb-mcp", "tinydb-proto-lib"]
+# `fuzz/` is a `cargo fuzz` crate: nightly, its own lockfile, not shipped.
+exclude = ["fuzz"]
 resolver = "2"
 
 [profile.release]

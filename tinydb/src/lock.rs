@@ -28,13 +28,14 @@ impl RootLock {
             .truncate(false)
             .open(&path)
             .map_err(|e| anyhow::anyhow!("open {}: {e}", path.display()))?;
-        sync::try_exclusive(&file).map_err(|e| {
-            anyhow::anyhow!(
+        try_exclusive(&file).map_err(|e| match e {
+            LockError::Held(e) => anyhow::anyhow!(
                 "{}: another tinydb server is already serving {} ({e}); \
                  stop it first, or point TINYDB_ROOT elsewhere",
                 path.display(),
                 root.display()
-            )
+            ),
+            LockError::Io(e) => anyhow::anyhow!("flock {}: {e}", path.display()),
         })?;
         let _ = crate::paths::restrict(&path, 0o600);
         // Diagnostic only: which process holds the lock.
@@ -44,40 +45,28 @@ impl RootLock {
     }
 }
 
-#[cfg(unix)]
-mod sync {
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::AsRawFd;
-
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-
-    // `flock` ships with libc, which the process already links: declaring the
-    // one symbol avoids a `libc` dependency.
-    unsafe extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-
-    /// Exclusive non-blocking lock. `WouldBlock` means another process holds it.
-    pub fn try_exclusive(file: &File) -> io::Result<()> {
-        // SAFETY: the fd belongs to `file` and is valid for this call.
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
+/// Why taking the lock failed.
+enum LockError {
+    /// Another process holds it.
+    Held(std::io::Error),
+    Io(std::io::Error),
 }
 
-#[cfg(not(unix))]
-mod sync {
-    use std::fs::File;
-    use std::io;
-
-    /// Not enforced off unix: run a single instance per root.
-    pub fn try_exclusive(_file: &File) -> io::Result<()> {
-        Ok(())
+/// Exclusive non-blocking lock, via `std` (`flock` on unix, `LockFileEx` on
+/// windows) — no hand-declared FFI, no `unsafe`.
+fn try_exclusive(file: &File) -> Result<(), LockError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(LockError::Held(std::io::ErrorKind::WouldBlock.into()))
+        }
+        // A platform without advisory locks cannot enforce the invariant, but
+        // refusing to start there would be worse: the operator keeps the
+        // single-instance contract instead.
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("warning: filesystem locks are unsupported here; run one server per root");
+            Ok(())
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(LockError::Io(e)),
     }
 }

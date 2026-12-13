@@ -5,6 +5,8 @@
 //! - `store`: saved servers (pinned cert + credentials), behind the `store`
 //!   feature because the OS keyring crates do not build everywhere.
 
+#![forbid(unsafe_code)]
+
 pub mod client;
 pub mod error;
 pub mod pinned;

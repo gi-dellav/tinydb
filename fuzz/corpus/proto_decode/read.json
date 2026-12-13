@@ -1,0 +1,1 @@
+{"id":1,"op":"read","db":"shop","sql":"SELECT * FROM t WHERE a = ?1","params":[1]}

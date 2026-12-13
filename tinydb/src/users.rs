@@ -68,7 +68,9 @@ pub fn open_users_db(
     path: &std::path::Path,
     config: &DbConfig,
 ) -> anyhow::Result<rusqlite::Connection> {
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let conn = rusqlite::Connection::open(path)?;
     config.apply(&conn)?;
     conn.execute_batch(SCHEMA)?;
@@ -77,7 +79,9 @@ pub fn open_users_db(
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let argon2 = Argon2::default();
-    let hash = argon2.hash_password(password.as_bytes()).map_err(|e| anyhow::anyhow!("hash password: {e}"))?;
+    let hash = argon2
+        .hash_password(password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("hash password: {e}"))?;
     Ok(hash.to_string())
 }
 
@@ -93,11 +97,9 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 /// Verify a username/password against users.db.
 /// Returns the role on success.
 pub fn verify_login(users_db: &std::path::Path, username: &str, password: &str) -> Option<Role> {
-    let conn = rusqlite::Connection::open_with_flags(
-        users_db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let conn =
+        rusqlite::Connection::open_with_flags(users_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
     let (hash, role): (String, String) = conn
         .query_row(
             "SELECT password_hash, role FROM users WHERE username = ?1",

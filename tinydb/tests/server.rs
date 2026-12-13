@@ -9,7 +9,6 @@ use tinydb::users::Role;
 use tinydb_proto_lib::{Request, Response};
 use tokio::io::BufReader;
 
-
 fn request(op: &str) -> Request {
     serde_json::from_value(serde_json::json!({"id": 7, "op": op})).unwrap()
 }
@@ -57,16 +56,25 @@ async fn read_line_capped_frames_lines() {
     let mut r = BufReader::new(data);
     let mut buf = Vec::new();
     assert_eq!(
-        read_line_capped(&mut r, &mut buf, 16).await.unwrap().as_deref(),
+        read_line_capped(&mut r, &mut buf, 16)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("abc")
     );
     assert_eq!(
-        read_line_capped(&mut r, &mut buf, 16).await.unwrap().as_deref(),
+        read_line_capped(&mut r, &mut buf, 16)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("def")
     );
     // A bare newline is a (empty) line, not EOF: keepalives stay legal.
     assert_eq!(
-        read_line_capped(&mut r, &mut buf, 16).await.unwrap().as_deref(),
+        read_line_capped(&mut r, &mut buf, 16)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("")
     );
     assert_eq!(read_line_capped(&mut r, &mut buf, 16).await.unwrap(), None);
@@ -89,11 +97,17 @@ async fn read_line_capped_frames_lines_split_over_chunks() {
     let mut r = BufReader::with_capacity(3, data);
     let mut buf = Vec::new();
     assert_eq!(
-        read_line_capped(&mut r, &mut buf, 64).await.unwrap().as_deref(),
+        read_line_capped(&mut r, &mut buf, 64)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("hello world")
     );
     assert_eq!(
-        read_line_capped(&mut r, &mut buf, 64).await.unwrap().as_deref(),
+        read_line_capped(&mut r, &mut buf, 64)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("next")
     );
     assert_eq!(read_line_capped(&mut r, &mut buf, 64).await.unwrap(), None);
@@ -140,7 +154,11 @@ async fn read_line_capped_enforces_limit() {
 
 #[test]
 fn throttle_allows_typos_then_backs_off_exponentially() {
-    let t = LoginThrottle::with_limits(3, std::time::Duration::from_secs(1), std::time::Duration::from_secs(60));
+    let t = LoginThrottle::with_limits(
+        3,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(60),
+    );
     let t0 = std::time::Instant::now();
 
     // The free attempts never block.
@@ -150,14 +168,26 @@ fn throttle_allows_typos_then_backs_off_exponentially() {
     }
     // 4th failure: 1s. 5th: 2s. 6th: 4s — measured from the failure instant.
     t.failure_at("alice", t0);
-    assert_eq!(t.check_at("alice", t0), Some(std::time::Duration::from_secs(1)));
+    assert_eq!(
+        t.check_at("alice", t0),
+        Some(std::time::Duration::from_secs(1))
+    );
     t.failure_at("alice", t0);
-    assert_eq!(t.check_at("alice", t0), Some(std::time::Duration::from_secs(2)));
+    assert_eq!(
+        t.check_at("alice", t0),
+        Some(std::time::Duration::from_secs(2))
+    );
     t.failure_at("alice", t0);
-    assert_eq!(t.check_at("alice", t0), Some(std::time::Duration::from_secs(4)));
+    assert_eq!(
+        t.check_at("alice", t0),
+        Some(std::time::Duration::from_secs(4))
+    );
 
     // The wait expires on its own, and other names are unaffected.
-    assert_eq!(t.check_at("alice", t0 + std::time::Duration::from_secs(4)), None);
+    assert_eq!(
+        t.check_at("alice", t0 + std::time::Duration::from_secs(4)),
+        None
+    );
     assert_eq!(t.check_at("bob", t0), None);
 }
 
@@ -170,7 +200,11 @@ fn throttle_caps_the_wait_and_clears_on_success() {
     for i in 0..40 {
         t.failure_at("alice", t0);
         let wait = t.check_at("alice", t0).expect("throttled");
-        assert_eq!(wait, cap.min(std::time::Duration::from_secs(1) * (1u32 << i.min(5))), "attempt {i}");
+        assert_eq!(
+            wait,
+            cap.min(std::time::Duration::from_secs(1) * (1u32 << i.min(5))),
+            "attempt {i}"
+        );
         assert!(wait <= cap);
     }
     t.success("alice");
@@ -180,7 +214,11 @@ fn throttle_caps_the_wait_and_clears_on_success() {
 
 #[test]
 fn throttle_forgets_idle_names_so_it_stays_bounded() {
-    let t = LoginThrottle::with_limits(1, std::time::Duration::from_secs(1), std::time::Duration::from_secs(10));
+    let t = LoginThrottle::with_limits(
+        1,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+    );
     let t0 = std::time::Instant::now();
     for n in 0..100 {
         t.failure_at(&format!("u{n}"), t0);
@@ -190,7 +228,10 @@ fn throttle_forgets_idle_names_so_it_stays_bounded() {
     t.failure_at("late", t0 + std::time::Duration::from_secs(11));
     assert_eq!(t.len(), 1);
     // ...including the counter, so a returning name starts clean.
-    assert_eq!(t.check_at("u0", t0 + std::time::Duration::from_secs(11)), None);
+    assert_eq!(
+        t.check_at("u0", t0 + std::time::Duration::from_secs(11)),
+        None
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -247,28 +288,21 @@ mod e2e {
             let paths = TinyPaths::from_root(root.clone());
             paths.ensure_dirs().unwrap();
             let config = Arc::new(config);
-            users::create_user_direct(&paths.users_db, &config, "root", "pw", Role::Admin)
-                .unwrap();
+            users::create_user_direct(&paths.users_db, &config, "root", "pw", Role::Admin).unwrap();
             users::create_user_direct(&paths.users_db, &config, "bob", "pw", Role::Standard)
                 .unwrap();
-            let acceptor = tinydb::tls::acceptor(
-                tinydb::tls::load_or_generate(&paths, false).unwrap(),
-            );
+            let acceptor =
+                tinydb::tls::acceptor(tinydb::tls::load_or_generate(&paths, false).unwrap());
             let cert_pem = std::fs::read(&paths.cert_file).unwrap();
             let paths = Arc::new(paths);
             let stats = Arc::new(Stats::default());
             let writes = WriteRegistry::new(paths.clone(), config.clone(), stats.clone());
             let reads = ReadPool::new(paths.clone(), config.clone(), stats.clone());
-            let admin = DbAdmin::new(
-                paths.clone(),
-                config.clone(),
-                writes.clone(),
-                reads.clone(),
-            )
-            .with_backups(Arc::new(BackupStore::new(
-                paths.clone(),
-                Arc::new(BackupConfig::default()),
-            )));
+            let admin = DbAdmin::new(paths.clone(), config.clone(), writes.clone(), reads.clone())
+                .with_backups(Arc::new(BackupStore::new(
+                    paths.clone(),
+                    Arc::new(BackupConfig::default()),
+                )));
             let state = ServerState {
                 paths: paths.clone(),
                 writes: writes.clone(),
@@ -473,18 +507,31 @@ mod e2e {
         let mut empty_batch = db_req(OP_WRITE_BATCH, "shop");
         empty_batch.sqls = Some(vec![]);
         assert!(err_text(&c.send(empty_batch).await).contains("at least one statement"));
-        assert!(err_text(&c.send(write_req("shop", "INSERT INTO nope(v) VALUES(1)")).await).contains("no such table"));
+        assert!(
+            err_text(
+                &c.send(write_req("shop", "INSERT INTO nope(v) VALUES(1)"))
+                    .await
+            )
+            .contains("no such table")
+        );
         let mut broken_batch = db_req(OP_WRITE_BATCH, "shop");
         broken_batch.sqls = Some(vec!["INSERT INTO nope(v) VALUES(1)".to_string()]);
         assert!(!c.send(broken_batch).await.ok);
 
         assert!(err_text(&c.send(db_req(OP_READ, "shop")).await).contains("requires sql"));
         assert!(err_text(&c.send(db_req(OP_READ, "")).await).contains("missing db"));
-        assert!(err_text(&c.send(read_req("shop", "SELECT * FROM nope")).await).contains("prepare"));
-        let rows = c.send(read_req("shop", "SELECT id, v FROM t ORDER BY id")).await;
+        assert!(
+            err_text(&c.send(read_req("shop", "SELECT * FROM nope")).await).contains("prepare")
+        );
+        let rows = c
+            .send(read_req("shop", "SELECT id, v FROM t ORDER BY id"))
+            .await;
         assert!(rows.ok);
         assert_eq!(rows.row_count, Some(2));
-        assert_eq!(rows.columns.unwrap(), vec!["id".to_string(), "v".to_string()]);
+        assert_eq!(
+            rows.columns.unwrap(),
+            vec!["id".to_string(), "v".to_string()]
+        );
         assert!(err_text(&c.send(read_req("bad/name", "SELECT 1")).await).contains("invalid"));
 
         // snapshots
@@ -520,7 +567,10 @@ mod e2e {
         restore.backup = Some(snap2);
         let restored = c.send(restore).await;
         assert!(restored.ok);
-        assert!(restored.backup.is_some(), "the pre-restore snapshot is returned");
+        assert!(
+            restored.backup.is_some(),
+            "the pre-restore snapshot is returned"
+        );
 
         // drop
         assert!(err_text(&c.send(req(OP_DB_DROP)).await).contains("requires db"));
@@ -547,7 +597,10 @@ mod e2e {
         assert!(admin.send(db_req(OP_DB_CREATE, "shop")).await.ok);
         assert!(
             admin
-                .send(write_req("~shared", "CREATE TABLE t(id INTEGER PRIMARY KEY)"))
+                .send(write_req(
+                    "~shared",
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY)"
+                ))
                 .await
                 .ok
         );
@@ -563,8 +616,11 @@ mod e2e {
         // Read-only databases accept reads and refuse writes.
         assert!(bob.send(read_req("~shared", "SELECT * FROM t")).await.ok);
         assert!(
-            err_text(&bob.send(write_req("~shared", "INSERT INTO t DEFAULT VALUES")).await)
-                .contains("readonly")
+            err_text(
+                &bob.send(write_req("~shared", "INSERT INTO t DEFAULT VALUES"))
+                    .await
+            )
+            .contains("readonly")
         );
         let mut batch = db_req(OP_WRITE_BATCH, "~shared");
         batch.sqls = Some(vec!["INSERT INTO t DEFAULT VALUES".to_string()]);
@@ -575,9 +631,7 @@ mod e2e {
             err_text(&bob.send(write_req("#users", "DELETE FROM users")).await)
                 .contains("admin-only")
         );
-        assert!(
-            err_text(&bob.send(db_req(OP_DB_CREATE, "x")).await).contains("Admin-only")
-        );
+        assert!(err_text(&bob.send(db_req(OP_DB_CREATE, "x")).await).contains("Admin-only"));
         h.stop().await;
     }
 

@@ -147,7 +147,10 @@ fn help_and_bad_flags_are_answered_without_starting() {
 
     let (status, _, stderr) = run(&root, &["--temp-store", "tape"]);
     assert!(!status.success());
-    assert!(stderr.contains("--temp-store wants memory|file"), "{stderr}");
+    assert!(
+        stderr.contains("--temp-store wants memory|file"),
+        "{stderr}"
+    );
 
     let (status, _, stderr) = run(&root, &["--host", "localhost.example", "--print-config"]);
     assert!(!status.success());
@@ -174,7 +177,10 @@ fn config_file_and_command_line_values_are_validated() {
     std::fs::write(root.join("config.toml"), "[sqlite]\ncache_mb = 0\n").unwrap();
     let (status, _, stderr) = run(&root, &[]);
     assert!(!status.success());
-    assert!(stderr.contains("cache_mb") && stderr.contains("config.toml"), "{stderr}");
+    assert!(
+        stderr.contains("cache_mb") && stderr.contains("config.toml"),
+        "{stderr}"
+    );
 
     // From the flags: the error names the command line, and `--no-config`
     // makes the file irrelevant.
@@ -239,7 +245,13 @@ fn print_config_dumps_every_flag() {
     // The same flags with `--sync-full --temp-store memory` flip back.
     let (status, stdout, _) = run(
         &root,
-        &["--no-config", "--print-config", "--sync-full", "--temp-store", "memory"],
+        &[
+            "--no-config",
+            "--print-config",
+            "--sync-full",
+            "--temp-store",
+            "memory",
+        ],
     );
     assert!(status.success());
     assert!(stdout.contains("sync = \"full\""), "{stdout}");
@@ -446,7 +458,7 @@ fn fix_profile_permissions() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_database_that_cannot_be_initialised_is_reported_and_removed() {
-    use tinydb_proto_lib::{decode_response, encode_request, Request, Response};
+    use tinydb_proto_lib::{Request, Response, decode_response, encode_request};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 

@@ -93,7 +93,8 @@ impl BackupStore {
             ms => Some(Instant::now() + Duration::from_millis(ms)),
         };
         {
-            let backup = SqliteBackup::new(&from, &mut to).with_context(|| format!("start backup of '{db}'"))?;
+            let backup = SqliteBackup::new(&from, &mut to)
+                .with_context(|| format!("start backup of '{db}'"))?;
             loop {
                 if let Some(deadline) = deadline
                     && Instant::now() > deadline
@@ -227,7 +228,9 @@ impl BackupStore {
         }
         sort_newest_first(&mut all);
         for old in all.into_iter().skip(self.config.keep) {
-            if let Ok(path) = self.paths.backup_path(db, &old.id) { let _ = std::fs::remove_file(path); }
+            if let Ok(path) = self.paths.backup_path(db, &old.id) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -249,7 +252,9 @@ pub fn next_id(dir: &Path) -> String {
         let id = format!("{ms}-{}", SEQ.fetch_add(1, Ordering::Relaxed));
         let taken =
             dir.join(format!("{id}.db")).exists() || dir.join(format!("{id}.db{PARTIAL}")).exists();
-        if !taken { return id; }
+        if !taken {
+            return id;
+        }
     }
 }
 
@@ -309,9 +314,13 @@ pub fn verify_snapshot(to: &Connection, db: &str) -> anyhow::Result<()> {
 }
 
 fn sync_file(path: &Path) -> anyhow::Result<()> {
-    let opened = std::fs::OpenOptions::new().read(true).write(true).open(path);
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path);
     let file = opened.with_context(|| format!("open {}", path.display()))?;
-    file.sync_all().with_context(|| format!("fsync {}", path.display()))
+    file.sync_all()
+        .with_context(|| format!("fsync {}", path.display()))
 }
 
 pub fn now_ms() -> u64 {

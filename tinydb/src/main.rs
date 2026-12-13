@@ -1,8 +1,12 @@
-//! Server entry point: banner, flags, wiring, signals, shutdown.
+//! Server entry point: banner, flags, wiring, signals.
+
+#![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(feature = "backup")]
+use tinydb::backup::BackupStore;
 use tinydb::boot::{self, Overrides, num, value};
 use tinydb::config::{BackupConfig, DbConfig};
 use tinydb::db::{ReadPool, WriteRegistry};
@@ -13,8 +17,6 @@ use tinydb::server::{ServerState, serve};
 use tinydb::stats::Stats;
 use tinydb::throttle::LoginThrottle;
 use tinydb::{lock, paths, tls, users};
-#[cfg(feature = "backup")]
-use tinydb::backup::BackupStore;
 
 /// Loopback by default: exposing SQLite over the network is opt-in
 /// (`--host`/`[server] host`), never a default.
@@ -149,7 +151,9 @@ async fn main() -> anyhow::Result<()> {
     // A literal IP only: binding a DNS name would resolve at startup and could
     // silently land on a different interface than the operator meant.
     let ip: std::net::IpAddr = host.parse().map_err(|_| {
-        anyhow::anyhow!("invalid --host '{host}': expected an IP address (e.g. 127.0.0.1, 0.0.0.0, ::1)")
+        anyhow::anyhow!(
+            "invalid --host '{host}': expected an IP address (e.g. 127.0.0.1, 0.0.0.0, ::1)"
+        )
     })?;
     if let Some(c) = o.cert {
         cert_override = Some(c);
@@ -268,9 +272,24 @@ async fn main() -> anyhow::Result<()> {
         config.max_rows.to_string()
     };
     kv2("sync", config.synchronous(), "max_rows", &max_rows_display);
-    kv2("temp_store", config.temp_store(), "cache", &format!("{}MB", config.cache_mb));
-    kv2("mmap", &format!("{}MB", config.mmap_mb), "read_pool", &config.read_pool_size.to_string());
-    kv2("slow_ms", &config.slow_ms.to_string(), "max_conns", &config.max_conns.to_string());
+    kv2(
+        "temp_store",
+        config.temp_store(),
+        "cache",
+        &format!("{}MB", config.cache_mb),
+    );
+    kv2(
+        "mmap",
+        &format!("{}MB", config.mmap_mb),
+        "read_pool",
+        &config.read_pool_size.to_string(),
+    );
+    kv2(
+        "slow_ms",
+        &config.slow_ms.to_string(),
+        "max_conns",
+        &config.max_conns.to_string(),
+    );
     kv2(
         "max_line",
         &format!("{}B", config.max_line_bytes),
@@ -347,7 +366,10 @@ fn stop_signals() -> (tokio::signal::unix::Signal, tokio::signal::unix::Signal) 
 
 /// Resolve on SIGINT or SIGTERM (the latter is what systemd sends).
 #[cfg(unix)]
-async fn wait_for_signal(mut sigint: tokio::signal::unix::Signal, mut sigterm: tokio::signal::unix::Signal) {
+async fn wait_for_signal(
+    mut sigint: tokio::signal::unix::Signal,
+    mut sigterm: tokio::signal::unix::Signal,
+) {
     tokio::select! {
         _ = sigint.recv() => {}
         _ = sigterm.recv() => {}

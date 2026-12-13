@@ -50,11 +50,17 @@ fn sme_defaults_take_effect() {
     assert_eq!(cfg.max_result_bytes, MAX_RESULT_BYTES);
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     cfg.apply(&conn).unwrap();
-    let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+    let cache: i64 = conn
+        .query_row("PRAGMA cache_size", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(cache, -65536, "64 MiB page cache in KiB");
-    let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+    let fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(fk, 1, "FK enforcement on");
-    let ts: i64 = conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
+    let ts: i64 = conn
+        .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(ts, 0, "trusted_schema off");
     let defensive = conn
         .db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
@@ -70,12 +76,17 @@ fn sme_defaults_take_effect() {
     let fconn = rusqlite::Connection::open(dir.join("t.db")).unwrap();
     cfg.apply(&fconn).unwrap();
     // mmap_size only reports a value on file-backed DBs (:memory: has none).
-    let mmap: i64 = fconn.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
+    let mmap: i64 = fconn
+        .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(mmap, 256 * 1024 * 1024, "256 MiB mmap window by default");
     let ckpt: i64 = fconn
         .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ckpt, 0, "auto-checkpoint disabled; writer checkpoints on idle");
+    assert_eq!(
+        ckpt, 0,
+        "auto-checkpoint disabled; writer checkpoints on idle"
+    );
     let jsl: i64 = fconn
         .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
         .unwrap();

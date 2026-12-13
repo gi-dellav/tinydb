@@ -4,13 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
-use tinydb::config::DbConfig;
 #[cfg(feature = "backup")]
 use tinydb::config::BackupConfig;
+use tinydb::config::DbConfig;
 use tinydb::db::{ReadPool, WriteRegistry};
 use tinydb::dbadmin::{DbAdmin, remove_db_files};
 use tinydb::paths::TinyPaths;
-
 
 fn admin(root: PathBuf) -> (DbAdmin, WriteRegistry, ReadPool, Arc<TinyPaths>) {
     let paths = TinyPaths::from_root(root.clone());
@@ -19,12 +18,7 @@ fn admin(root: PathBuf) -> (DbAdmin, WriteRegistry, ReadPool, Arc<TinyPaths>) {
     let config = Arc::new(DbConfig::default());
     let writes = WriteRegistry::new(paths.clone(), config.clone(), Arc::default());
     let reads = ReadPool::new(paths.clone(), config.clone(), Arc::default());
-    let admin = DbAdmin::new(
-        paths.clone(),
-        config,
-        writes.clone(),
-        reads.clone(),
-    );
+    let admin = DbAdmin::new(paths.clone(), config, writes.clone(), reads.clone());
     (admin, writes, reads, paths)
 }
 
@@ -52,11 +46,17 @@ async fn create_list_drop_cycle() {
 
     // The new DB is immediately usable over the normal write/read path.
     writes
-        .submit("shop", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+        .submit(
+            "shop",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     let no_params: Vec<Value> = vec![];
-    reads.read("shop", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+    reads
+        .read("shop", "SELECT COUNT(*) FROM t", &no_params)
+        .unwrap();
 
     admin.drop_db("shop").unwrap();
     assert!(!paths.db_path("shop").unwrap().exists());
@@ -65,7 +65,11 @@ async fn create_list_drop_cycle() {
     // Re-creating the same name after a drop works (no stale tombstone).
     admin.create("shop").unwrap();
     writes
-        .submit("shop", "CREATE TABLE t2(id INTEGER PRIMARY KEY)".into(), vec![])
+        .submit(
+            "shop",
+            "CREATE TABLE t2(id INTEGER PRIMARY KEY)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     admin.drop_db("shop").unwrap();
@@ -152,9 +156,7 @@ async fn writes_fail_fast_while_closing() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn admin_without_dirs(
-    root: PathBuf,
-) -> (DbAdmin, WriteRegistry, ReadPool, Arc<TinyPaths>) {
+fn admin_without_dirs(root: PathBuf) -> (DbAdmin, WriteRegistry, ReadPool, Arc<TinyPaths>) {
     let paths = Arc::new(TinyPaths::from_root(root));
     let config = Arc::new(DbConfig::default());
     let writes = WriteRegistry::new(paths.clone(), config.clone(), Arc::default());
@@ -265,8 +267,8 @@ mod backup {
             paths.clone(),
             Arc::new(BackupConfig::default()),
         ));
-        let admin = DbAdmin::new(paths.clone(), config, writes.clone(), reads.clone())
-            .with_backups(store);
+        let admin =
+            DbAdmin::new(paths.clone(), config, writes.clone(), reads.clone()).with_backups(store);
         (admin, writes, reads)
     }
 

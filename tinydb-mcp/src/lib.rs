@@ -5,6 +5,8 @@
 //! every request carries `Authorization: Bearer USER:PASSWORD`, so one process
 //! can serve several users, each with its own tinydb session and role.
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod format;
 pub mod session;
@@ -116,10 +118,13 @@ mod tests {
     #[cfg(not(feature = "http"))]
     #[tokio::test]
     async fn http_mode_without_the_feature_is_a_clear_error() {
-        let err = run(config(gates(false, false)), Transport::Http("127.0.0.1:0".into()))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = run(
+            config(gates(false, false)),
+            Transport::Http("127.0.0.1:0".into()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("`http` feature"), "{err}");
         assert!(err.contains("cargo build --features http"), "{err}");
     }

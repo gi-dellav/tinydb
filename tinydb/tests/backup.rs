@@ -9,13 +9,11 @@ use std::sync::atomic::Ordering;
 use rusqlite::Connection;
 use tinydb::backup::{
     BackupStore, PARTIAL, SEQ, next_id, now_ms, publish, remove_partials, seq_of,
-    sort_newest_first,
-    verify_snapshot,
+    sort_newest_first, verify_snapshot,
 };
 use tinydb::config::{BackupConfig, DbConfig};
 use tinydb::paths::TinyPaths;
 use tinydb_proto_lib::BackupInfo;
-
 
 fn store(root: &Path, config: BackupConfig) -> BackupStore {
     let paths = TinyPaths::from_root(root.to_path_buf());

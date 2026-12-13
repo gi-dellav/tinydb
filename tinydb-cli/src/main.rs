@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io::{BufRead, IsTerminal, Write};
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -426,11 +428,12 @@ fn logical_name(host: &Option<String>, port: Option<u16>) -> String {
 /// stays part of the name.
 fn split_host_port(s: &str) -> (Option<String>, Option<u16>) {
     match s.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && !host.contains(':') => match port.parse::<u16>()
-        {
-            Ok(p) => (Some(host.to_string()), Some(p)),
-            Err(_) => (Some(s.to_string()), None),
-        },
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            match port.parse::<u16>() {
+                Ok(p) => (Some(host.to_string()), Some(p)),
+                Err(_) => (Some(s.to_string()), None),
+            }
+        }
         _ => (Some(s.to_string()), None),
     }
 }
@@ -867,7 +870,10 @@ fn print_read<W: Write>(resp: &Response, as_json: bool, out: &mut W) -> anyhow::
         writeln!(out, "(no columns)")?;
         return Ok(());
     }
-    let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(cell_text).collect()).collect();
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.iter().map(cell_text).collect())
+        .collect();
     let mut widths: Vec<usize> = cols.iter().map(|c| c.len()).collect();
     for row in &cells {
         for (i, c) in row.iter().enumerate() {
@@ -888,7 +894,13 @@ fn print_read<W: Write>(resp: &Response, as_json: bool, out: &mut W) -> anyhow::
         let line: Vec<String> = row
             .iter()
             .enumerate()
-            .map(|(i, c)| format!("{:<w$}", truncate(c, 60), w = widths.get(i).copied().unwrap_or(0)))
+            .map(|(i, c)| {
+                format!(
+                    "{:<w$}",
+                    truncate(c, 60),
+                    w = widths.get(i).copied().unwrap_or(0)
+                )
+            })
             .collect();
         writeln!(out, "{}", line.join(" | "))?;
     }
@@ -1001,8 +1013,9 @@ fn sql_or_stdin(sql: Option<String>) -> anyhow::Result<String> {
 fn parse_params(raw: &[String]) -> anyhow::Result<Vec<Value>> {
     raw.iter()
         .map(|s| {
-            serde_json::from_str(s)
-                .with_context(|| format!("--param is not valid JSON: {s} (quote strings: '\"abc\"')"))
+            serde_json::from_str(s).with_context(|| {
+                format!("--param is not valid JSON: {s} (quote strings: '\"abc\"')")
+            })
         })
         .collect()
 }
@@ -1032,14 +1045,18 @@ fn print_stats<W: Write>(s: &Value, out: &mut W) -> anyhow::Result<()> {
         for k in p {
             v = &v[*k];
         }
-        v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+        v.as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".into())
     };
     let avg = |p: &[&str]| -> String {
         let mut v = s;
         for k in p {
             v = &v[*k];
         }
-        v.as_f64().map(|f| format!("{f:.1}ms")).unwrap_or_else(|| "-".into())
+        v.as_f64()
+            .map(|f| format!("{f:.1}ms"))
+            .unwrap_or_else(|| "-".into())
     };
     writeln!(
         out,
@@ -1120,7 +1137,10 @@ mod tests {
             split_host_port("db.lan:5000"),
             (Some("db.lan".to_string()), Some(5000))
         );
-        assert_eq!(split_host_port("db.lan"), (Some("db.lan".to_string()), None));
+        assert_eq!(
+            split_host_port("db.lan"),
+            (Some("db.lan".to_string()), None)
+        );
         assert_eq!(
             split_host_port("127.0.0.1"),
             (Some("127.0.0.1".to_string()), None)
@@ -1236,7 +1256,9 @@ mod tests {
                     break;
                 }
                 let req = decode_request(line.trim_end()).unwrap();
-                let Some(mut reply) = pending.next() else { break };
+                let Some(mut reply) = pending.next() else {
+                    break;
+                };
                 reply.id = req.id;
                 recorder.lock().unwrap().push(req);
                 if wr
@@ -1289,7 +1311,8 @@ mod tests {
             &["id", "name"],
             vec![vec![json!(1), json!("ada")], vec![json!(2), json!("grace")]],
         );
-        let (result, out, seen) = run(read("shop", "SELECT id, name FROM t"), false, vec![ok]).await;
+        let (result, out, seen) =
+            run(read("shop", "SELECT id, name FROM t"), false, vec![ok]).await;
         result.unwrap();
         assert_eq!(
             out, "id | name \n---+------\n1  | ada  \n2  | grace\n(2 rows)\n",
@@ -1316,10 +1339,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_renders_null_and_nested_values() {
-        let ok = rows_reply(
-            &["n", "doc"],
-            vec![vec![Value::Null, json!({"a": [1, 2]})]],
-        );
+        let ok = rows_reply(&["n", "doc"], vec![vec![Value::Null, json!({"a": [1, 2]})]]);
         let (result, out, _) = run(read("shop", "SELECT n, doc FROM t"), false, vec![ok]).await;
         result.unwrap();
         assert!(out.contains("NULL"), "{out}");
@@ -1328,7 +1348,12 @@ mod tests {
 
     #[tokio::test]
     async fn read_without_columns_says_so() {
-        let (result, out, _) = run(read("shop", "EXPLAIN SELECT 1"), false, vec![Response::ok(0)]).await;
+        let (result, out, _) = run(
+            read("shop", "EXPLAIN SELECT 1"),
+            false,
+            vec![Response::ok(0)],
+        )
+        .await;
         result.unwrap();
         assert_eq!(out, "(no columns)\n");
     }
@@ -1394,7 +1419,10 @@ mod tests {
         ok.rows_affected = Some(2);
         let command = Command::Batch(BatchArgs {
             db: "shop".into(),
-            sqls: vec!["INSERT INTO t VALUES(?1)".into(), "UPDATE t SET n = 0".into()],
+            sqls: vec![
+                "INSERT INTO t VALUES(?1)".into(),
+                "UPDATE t SET n = 0".into(),
+            ],
             params: vec!["7".into()],
         });
         let (result, out, seen) = run(command, false, vec![ok]).await;
@@ -1640,7 +1668,13 @@ mod tests {
         );
         assert_eq!(seen[0].op, OP_WRITE);
         assert_eq!(seen[0].db.as_deref(), Some("#users"));
-        assert!(seen[0].sql.as_deref().unwrap().contains("hash_password(?2)"));
+        assert!(
+            seen[0]
+                .sql
+                .as_deref()
+                .unwrap()
+                .contains("hash_password(?2)")
+        );
         assert_eq!(
             seen[0].params.clone().unwrap(),
             vec![json!("bob"), json!("s3cret"), json!("Admin")],
@@ -1773,8 +1807,8 @@ mod tests {
             let (result, out, _) = run(command, true, vec![Response::ok(0)]).await;
             result.unwrap();
             // `--json` is the raw response, never a table or a summary line.
-            let parsed: Value = serde_json::from_str(&out)
-                .unwrap_or_else(|e| panic!("not JSON ({e}): {out}"));
+            let parsed: Value =
+                serde_json::from_str(&out).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"));
             assert_eq!(parsed["ok"], json!(true), "{out}");
         }
     }
@@ -1838,11 +1872,17 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
-        assert!(read_pem_file(&good.to_string_lossy()).unwrap().contains("BEGIN"));
+        assert!(
+            read_pem_file(&good.to_string_lossy())
+                .unwrap()
+                .contains("BEGIN")
+        );
 
         let bad = dir.join("bad.pem");
         std::fs::write(&bad, "just a key\n").unwrap();
-        let err = read_pem_file(&bad.to_string_lossy()).unwrap_err().to_string();
+        let err = read_pem_file(&bad.to_string_lossy())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("does not contain a PEM certificate"), "{err}");
 
         let missing = dir.join("nope.pem");
@@ -1876,7 +1916,14 @@ mod tests {
     #[test]
     fn global_flags_parse_everywhere() {
         let cli = Cli::parse_from([
-            "tinydb-cli", "--insecure", "--no-save", "--json", "--user", "alice", "read", "--db",
+            "tinydb-cli",
+            "--insecure",
+            "--no-save",
+            "--json",
+            "--user",
+            "alice",
+            "read",
+            "--db",
             "shop",
         ]);
         assert!(cli.insecure && cli.no_save && cli.json);
@@ -1888,7 +1935,10 @@ mod tests {
         assert!(cli.json);
         assert!(matches!(cli.command, Command::Stats));
 
-        assert!(Cli::try_parse_from(["tinydb-cli"]).is_err(), "a command is required");
+        assert!(
+            Cli::try_parse_from(["tinydb-cli"]).is_err(),
+            "a command is required"
+        );
         assert!(
             Cli::try_parse_from(["tinydb-cli", "read"]).is_err(),
             "--db is mandatory"

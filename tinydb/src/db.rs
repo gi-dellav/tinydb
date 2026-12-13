@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -103,7 +103,8 @@ pub fn register_hash_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx: &rusqlite::functions::Context| {
             let pw: String = ctx.get(0)?;
-            users::hash_password(&pw).map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
+            users::hash_password(&pw)
+                .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
         },
     )
 }
@@ -156,7 +157,9 @@ fn first_keyword(sql: &str) -> Option<String> {
             break;
         }
     }
-    let end = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let end = s
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(s.len());
     (end > 0).then(|| s[..end].to_ascii_uppercase())
 }
 
@@ -292,7 +295,9 @@ pub fn run_read(
     let n = columns.len();
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let bound = bind_params(params);
-    let mut q = stmt.query(rusqlite::params_from_iter(bound.iter())).context("query")?;
+    let mut q = stmt
+        .query(rusqlite::params_from_iter(bound.iter()))
+        .context("query")?;
     let mut bytes: usize = 0;
     while let Some(row) = q.next().context("fetch row")? {
         // Fail fast at the cap so clients paginate with LIMIT/OFFSET.
@@ -681,10 +686,7 @@ impl WriteRegistry {
             .name(format!("tinydb-write-{db_name}"))
             .spawn(move || writer_loop(paths, config, stats, db_name, rx))
             .context("spawn writer thread")?;
-        self.handles
-            .lock()
-            .unwrap()
-            .insert(db.to_string(), handle);
+        self.handles.lock().unwrap().insert(db.to_string(), handle);
         Ok(tx)
     }
 
@@ -752,8 +754,11 @@ fn open_writer_conn(
     db: &str,
 ) -> anyhow::Result<rusqlite::Connection> {
     let db_path = paths.db_path(db)?;
-    if let Some(parent) = db_path.parent() { std::fs::create_dir_all(parent)?; }
-    let conn = rusqlite::Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = rusqlite::Connection::open(&db_path)
+        .with_context(|| format!("open {}", db_path.display()))?;
     config.apply(&conn).context("apply pragmas")?;
     if db == "#users" {
         register_hash_fn(&conn)?;
@@ -771,10 +776,7 @@ fn is_poison_error(e: &anyhow::Error) -> bool {
 }
 
 /// Execute one prepared statement with bound params on the writer conn.
-fn exec_one(
-    conn: &rusqlite::Connection,
-    stmt: &WriteStmt,
-) -> anyhow::Result<WriteResult> {
+fn exec_one(conn: &rusqlite::Connection, stmt: &WriteStmt) -> anyhow::Result<WriteResult> {
     let sql = single_statement(&stmt.sql)?;
     let mut prepared = conn.prepare_cached(&sql).context("prepare")?;
     if prepared.parameter_count() != stmt.params.len() {
@@ -785,8 +787,9 @@ fn exec_one(
         );
     }
     let bound = bind_params(&stmt.params);
-    let rows_affected =
-        prepared.execute(rusqlite::params_from_iter(bound.iter())).context("execute")? as usize;
+    let rows_affected = prepared
+        .execute(rusqlite::params_from_iter(bound.iter()))
+        .context("execute")? as usize;
     let last_insert_rowid = conn.last_insert_rowid();
     Ok(WriteResult {
         rows_affected,
@@ -1008,14 +1011,16 @@ fn exec_job(
     // Per-job deadline: a runaway statement must not consume the budget of the
     // statements queued behind it in the same group.
     let _deadline = arm_deadline(conn, timeout_ms);
-    conn.execute_batch("SAVEPOINT tinydb_job").context("savepoint")?;
+    conn.execute_batch("SAVEPOINT tinydb_job")
+        .context("savepoint")?;
     let res = match job {
         WriteReq::One { stmt, .. } => exec_one(conn, stmt).map(GroupOutcome::One),
         WriteReq::Batch { stmts, .. } => exec_batch(conn, stmts).map(GroupOutcome::Batch),
     };
     match res {
         Ok(o) => {
-            conn.execute_batch("RELEASE tinydb_job").context("release savepoint")?;
+            conn.execute_batch("RELEASE tinydb_job")
+                .context("release savepoint")?;
             Ok(o)
         }
         Err(e) => {

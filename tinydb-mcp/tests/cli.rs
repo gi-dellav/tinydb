@@ -84,7 +84,14 @@ fn the_stdio_banner_goes_to_stderr() {
     // stdin is already closed, so the handshake fails after the banner.
     let out = mcp(
         &dir,
-        &["--insecure", "--user", "alice", "--password", "pw", "--read-only"],
+        &[
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--read-only",
+        ],
     );
     let err = stderr(&out);
     assert!(err.contains("tinydb-mcp "), "{err}");
@@ -151,11 +158,7 @@ fn http_mode_without_the_feature_build_is_refused() {
     let dir = root("http-off");
     let out = mcp(&dir, &["--insecure", "--http", "127.0.0.1:0"]);
     assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("`http` feature"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("`http` feature"), "{}", stderr(&out));
     assert!(out.stdout.is_empty(), "stdout is the MCP wire");
     let _ = std::fs::remove_dir_all(&dir);
 }

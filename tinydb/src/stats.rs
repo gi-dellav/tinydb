@@ -84,7 +84,11 @@ impl Stats {
     /// Snapshot for the `stats` op. Averages are `null` until first sample.
     pub fn snapshot(&self) -> Value {
         let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
-        let (rt, wt, bt) = (load(&self.reads_total), load(&self.writes_total), load(&self.batches_total));
+        let (rt, wt, bt) = (
+            load(&self.reads_total),
+            load(&self.writes_total),
+            load(&self.batches_total),
+        );
         json!({
             "reads": {
                 "total": rt,

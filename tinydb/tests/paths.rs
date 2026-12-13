@@ -16,15 +16,7 @@ fn valid_names() {
 #[test]
 fn invalid_names() {
     for n in [
-        "",
-        "../evil",
-        "a/b",
-        "a\\b",
-        "..",
-        "foo;bar",
-        "foo bar",
-        ".hidden",
-        "/abs",
+        "", "../evil", "a/b", "a\\b", "..", "foo;bar", "foo bar", ".hidden", "/abs",
     ] {
         assert!(validate_db_name(n).is_err(), "{n}");
     }
@@ -33,16 +25,16 @@ fn invalid_names() {
 #[test]
 fn users_alias_maps_to_users_db() {
     let p = TinyPaths::from_root(PathBuf::from("/tmp/x"));
-    assert_eq!(p.db_path("#users").unwrap(), PathBuf::from("/tmp/x/users.db"));
+    assert_eq!(
+        p.db_path("#users").unwrap(),
+        PathBuf::from("/tmp/x/users.db")
+    );
     assert_eq!(
         p.db_path("shop").unwrap(),
         PathBuf::from("/tmp/x/dbs/shop.db")
     );
     // `#`/`~` prefixes are kept literally in the filename
-    assert_eq!(
-        p.db_path("#s").unwrap(),
-        PathBuf::from("/tmp/x/dbs/#s.db")
-    );
+    assert_eq!(p.db_path("#s").unwrap(), PathBuf::from("/tmp/x/dbs/#s.db"));
 }
 
 #[test]
@@ -52,12 +44,18 @@ fn resolve_honours_the_root_env_var_and_falls_back_to_home() {
         std::process::id(),
         rand::random::<u64>()
     ));
-    // SAFETY: nothing else in this binary reads TINYDB_ROOT.
-    unsafe { std::env::set_var("TINYDB_ROOT", &root) };
-    assert_eq!(TinyPaths::resolve().unwrap().root, root);
-    unsafe { std::env::remove_var("TINYDB_ROOT") };
+    // The env var wins over the home directory.
+    let from_env = TinyPaths::resolve_from(
+        Some(root.display().to_string()),
+        Some(PathBuf::from("/home/x")),
+    )
+    .unwrap();
+    assert_eq!(from_env.root, root);
     // No override: the home directory's `.tinydb` is the root.
-    assert!(TinyPaths::resolve().unwrap().root.ends_with(".tinydb"));
+    let from_home = TinyPaths::resolve_from(None, Some(PathBuf::from("/home/x"))).unwrap();
+    assert_eq!(from_home.root, PathBuf::from("/home/x/.tinydb"));
+    // Without either input there is no root to fall back to.
+    assert!(TinyPaths::resolve_from(None, None).is_err());
 }
 
 #[test]

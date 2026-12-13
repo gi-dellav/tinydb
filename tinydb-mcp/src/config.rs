@@ -464,10 +464,16 @@ mod tests {
 
         let mut a = base();
         a.read_only = true;
-        assert!(Config::resolve(a).await.is_ok(), "--read-only alone is fine");
+        assert!(
+            Config::resolve(a).await.is_ok(),
+            "--read-only alone is fine"
+        );
         let mut a = base();
         a.allow_admin = true;
-        assert!(Config::resolve(a).await.is_ok(), "--allow-admin alone is fine");
+        assert!(
+            Config::resolve(a).await.is_ok(),
+            "--allow-admin alone is fine"
+        );
     }
 
     #[tokio::test]
@@ -594,7 +600,11 @@ mod tests {
 
         let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:5000", "--port", "6000"]);
         assert_eq!(a.host_string(), "db.lan");
-        assert_eq!(a.port_or_default(), 6000, "--port wins over the host:port tail");
+        assert_eq!(
+            a.port_or_default(),
+            6000,
+            "--port wins over the host:port tail"
+        );
 
         let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:x"]);
         assert_eq!(a.host_string(), "db.lan:x");
@@ -604,7 +614,10 @@ mod tests {
     #[test]
     fn host_port_splitting_has_no_surprises() {
         assert_eq!(split_host_port(":5000"), (Some(":5000".into()), None));
-        assert_eq!(split_host_port("db.lan:70000"), (Some("db.lan:70000".into()), None));
+        assert_eq!(
+            split_host_port("db.lan:70000"),
+            (Some("db.lan:70000".into()), None)
+        );
         assert_eq!(split_host_port("::1"), (Some("::1".into()), None));
         assert_eq!(split_host_port(""), (Some(String::new()), None));
         assert_eq!(

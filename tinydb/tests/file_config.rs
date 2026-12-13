@@ -88,8 +88,8 @@ fn every_key_applies() {
     let file = FileConfig::load(&path).unwrap().unwrap();
     let mut cfg = DbConfig::default();
     file.apply_to(&mut cfg);
-    assert_eq!(cfg.sync_full, false);
-    assert_eq!(cfg.temp_store_memory, false);
+    assert!(!cfg.sync_full);
+    assert!(!cfg.temp_store_memory);
     assert_eq!(cfg.cache_mb, 8);
     assert_eq!(cfg.mmap_mb, 16);
     assert_eq!(cfg.read_pool_size, 2);

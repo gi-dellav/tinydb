@@ -137,11 +137,7 @@ impl DbConfig {
     }
 
     pub fn synchronous(&self) -> &'static str {
-        if self.sync_full {
-            "FULL"
-        } else {
-            "NORMAL"
-        }
+        if self.sync_full { "FULL" } else { "NORMAL" }
     }
 
     pub fn temp_store(&self) -> &'static str {
@@ -161,10 +157,7 @@ impl DbConfig {
         let mmap_bytes = (self.mmap_mb * 1024 * 1024) as i64;
         // Defensive mode: untrusted SQL can't corrupt the schema or misuse
         // PRAGMAs (defense in depth alongside trusted_schema=OFF below).
-        let _ = conn.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE,
-            true,
-        );
+        let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; \
              PRAGMA synchronous={}; \

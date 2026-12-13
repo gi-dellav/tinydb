@@ -69,7 +69,9 @@ fn generate_self_signed(paths: &TinyPaths) -> anyhow::Result<()> {
         rcgen::SanType::IpAddress(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
     ];
     let key_pair = rcgen::KeyPair::generate()?;
-    let cert = params.self_signed(&key_pair).map_err(|e| anyhow::anyhow!("rcgen generate: {e}"))?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| anyhow::anyhow!("rcgen generate: {e}"))?;
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
 

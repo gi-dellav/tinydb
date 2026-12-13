@@ -17,10 +17,16 @@ pub struct TinyPaths {
 
 impl TinyPaths {
     pub fn resolve() -> anyhow::Result<Self> {
-        if let Ok(root) = std::env::var("TINYDB_ROOT") {
+        Self::resolve_from(std::env::var("TINYDB_ROOT").ok(), dirs::home_dir())
+    }
+
+    /// `resolve` with its two environment inputs passed in, so the precedence
+    /// rule is testable without mutating the process environment.
+    pub fn resolve_from(root_env: Option<String>, home: Option<PathBuf>) -> anyhow::Result<Self> {
+        if let Some(root) = root_env {
             return Ok(Self::from_root(PathBuf::from(root)));
         }
-        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot resolve home dir"))?;
+        let home = home.ok_or_else(|| anyhow::anyhow!("cannot resolve home dir"))?;
         Ok(Self::from_root(home.join(".tinydb")))
     }
 

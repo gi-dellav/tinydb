@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use tinydb::lock::RootLock;
 
-
 fn temp_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "tinydb-lock-{}-{tag}-{:?}",

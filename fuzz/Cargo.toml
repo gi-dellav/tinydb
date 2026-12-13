@@ -1,0 +1,32 @@
+[package]
+name = "tinydb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tinydb = { path = "../tinydb" }
+tinydb-proto-lib = { path = "../tinydb-proto-lib" }
+
+# `cargo fuzz` wants a crate of its own, outside the workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "proto_decode"
+path = "fuzz_targets/proto_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "guards"
+path = "fuzz_targets/guards.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1

@@ -1,3 +1,8 @@
+// `Response` is the error type of the auth/access guards by design: every op
+// handler returns one, and boxing it would ripple through the whole request
+// path for no measurable gain.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -225,7 +230,10 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
     if let Some(wait) = state.login_throttle.check(&username) {
         return Response::err(
             req.id,
-            format!("too many failed logins: retry in {}s", wait.as_secs().max(1)),
+            format!(
+                "too many failed logins: retry in {}s",
+                wait.as_secs().max(1)
+            ),
         );
     }
     // Argon2 verify is expensive (~50-200ms): keep it off the async executor.
@@ -299,11 +307,7 @@ pub fn require_admin(req: &Request, session: &Session) -> Result<Role, Response>
     Ok(role)
 }
 
-fn check_access(
-    req: &Request,
-    role: Role,
-    is_read: bool,
-) -> Result<String, Response> {
+fn check_access(req: &Request, role: Role, is_read: bool) -> Result<String, Response> {
     let db = req.db.clone().unwrap_or_default();
     if db.is_empty() {
         return Err(Response::err(req.id, "missing db"));
@@ -314,7 +318,7 @@ fn check_access(
         crate::users::Access::ReadOnly if is_read => Ok(db),
         crate::users::Access::ReadOnly => Err(Response::err(
             req.id,
-            format!("forbidden: ~dbs are readonly for Standard"),
+            "forbidden: ~dbs are readonly for Standard",
         )),
         crate::users::Access::Deny => Err(Response::err(
             req.id,
@@ -502,7 +506,10 @@ async fn op_db_backups(req: Request, session: &Session, state: &ServerState) -> 
     let id = req.id;
     // No `db` lists every database's snapshots.
     let filter = req.db;
-    let res = run_blocking("db_backups", id, move || admin.backups_of(filter.as_deref())).await;
+    let res = run_blocking("db_backups", id, move || {
+        admin.backups_of(filter.as_deref())
+    })
+    .await;
     resolve(id, res, |list| {
         let mut resp = Response::ok(id);
         resp.backups = Some(list);
@@ -523,7 +530,10 @@ async fn op_db_backup_delete(req: Request, session: &Session, state: &ServerStat
     };
     let admin = state.admin.clone();
     let id = req.id;
-    let res = run_blocking("db_backup_delete", id, move || admin.delete_backup(&db, &backup)).await;
+    let res = run_blocking("db_backup_delete", id, move || {
+        admin.delete_backup(&db, &backup)
+    })
+    .await;
     resolve(id, res, |()| Response::ok(id))
 }
 

@@ -6,6 +6,8 @@
 //! the message shape breaks all of them at compile time instead of silently
 //! at run time.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

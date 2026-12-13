@@ -10,9 +10,8 @@ use serde_json::Value;
 use tinydb::config::DbConfig;
 use tinydb::db::{
     BatchResult, GroupOutcome, PooledGuard, ReadPool, Shard, Slot, WriteRegistry, WriteReq,
-    WriteResult, WriteStmt,
-    arm_deadline, batch_outcome, ensure_autocommit, join_writer, json_to_tosql, one_outcome,
-    open_read_conn, run_group, single_statement, truncate_sql,
+    WriteResult, WriteStmt, arm_deadline, batch_outcome, ensure_autocommit, join_writer,
+    json_to_tosql, one_outcome, open_read_conn, run_group, single_statement, truncate_sql,
 };
 use tinydb::paths::TinyPaths;
 use tinydb::stats::Stats;
@@ -69,7 +68,11 @@ async fn write_then_read_roundtrip() {
     let no_params: Vec<Value> = vec![];
 
     writes
-        .submit("shop", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "shop",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     let w = writes
@@ -88,7 +91,11 @@ async fn write_then_read_roundtrip() {
     // failing write doesn't poison the queue
     assert!(
         writes
-            .submit("shop", "INSERT INTO nope_missing (a) VALUES(1)".into(), vec![])
+            .submit(
+                "shop",
+                "INSERT INTO nope_missing (a) VALUES(1)".into(),
+                vec![]
+            )
             .await
             .is_err()
     );
@@ -111,7 +118,11 @@ async fn bound_params_insert_and_filter() {
     let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
 
     writes
-        .submit("p", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER)".into(), vec![])
+        .submit(
+            "p",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     // No string interpolation: values ride in `params`.
@@ -150,7 +161,11 @@ async fn batch_is_atomic_and_fast() {
     let no_params: Vec<Value> = vec![];
 
     writes
-        .submit("b", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "b",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
 
@@ -162,7 +177,9 @@ async fn batch_is_atomic_and_fast() {
     assert_eq!(b.statements, 500);
     assert_eq!(b.rows_affected, 500);
 
-    let r = reads.read("b", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+    let r = reads
+        .read("b", "SELECT COUNT(*) FROM t", &no_params)
+        .unwrap();
     assert_eq!(r.rows[0][0], Value::from(500));
 
     // Poison pill mid-batch: nothing is applied (all-or-nothing).
@@ -172,7 +189,9 @@ async fn batch_is_atomic_and_fast() {
         WriteStmt::new("INSERT INTO t(v) VALUES('never')".into(), vec![]),
     ];
     assert!(writes.submit_batch("b", stmts).await.is_err());
-    let r = reads.read("b", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+    let r = reads
+        .read("b", "SELECT COUNT(*) FROM t", &no_params)
+        .unwrap();
     assert_eq!(r.rows[0][0], Value::from(500), "batch rolled back");
 
     // Empty batches rejected without touching the writer thread.
@@ -189,7 +208,11 @@ async fn concurrent_writes_serialized() {
     let writes = WriteRegistry::test_registry(root.clone());
     let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
     writes
-        .submit("c", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "c",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     let mut handles = Vec::new();
@@ -206,7 +229,9 @@ async fn concurrent_writes_serialized() {
         h.await.unwrap();
     }
     let no_params: Vec<Value> = vec![];
-    let r = reads.read("c", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+    let r = reads
+        .read("c", "SELECT COUNT(*) FROM t", &no_params)
+        .unwrap();
     assert_eq!(r.rows[0][0], Value::from(20));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -225,16 +250,27 @@ async fn row_cap_trips_and_pagination_works() {
         },
     );
     writes
-        .submit("cap", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+        .submit(
+            "cap",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     for _ in 0..10 {
-        writes.submit("cap", "INSERT INTO t DEFAULT VALUES".into(), vec![]).await.unwrap();
+        writes
+            .submit("cap", "INSERT INTO t DEFAULT VALUES".into(), vec![])
+            .await
+            .unwrap();
     }
     let no_params: Vec<Value> = vec![];
-    let err = reads.read("cap", "SELECT * FROM t", &no_params).unwrap_err();
+    let err = reads
+        .read("cap", "SELECT * FROM t", &no_params)
+        .unwrap_err();
     assert!(format!("{err:#}").contains("row limit 5 exceeded"));
-    let page = reads.read("cap", "SELECT * FROM t LIMIT 5 OFFSET 0", &no_params).unwrap();
+    let page = reads
+        .read("cap", "SELECT * FROM t LIMIT 5 OFFSET 0", &no_params)
+        .unwrap();
     assert_eq!(page.rows.len(), 5);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -253,19 +289,29 @@ async fn result_byte_cap_trips() {
         },
     );
     writes
-        .submit("by", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "by",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     for _ in 0..10 {
         writes
-            .submit("by", "INSERT INTO t(v) VALUES('aaaaaaaaaaaaaaaa')".into(), vec![])
+            .submit(
+                "by",
+                "INSERT INTO t(v) VALUES('aaaaaaaaaaaaaaaa')".into(),
+                vec![],
+            )
             .await
             .unwrap();
     }
     let no_params: Vec<Value> = vec![];
     let err = reads.read("by", "SELECT v FROM t", &no_params).unwrap_err();
     assert!(format!("{err:#}").contains("result exceeds"), "{err:#}");
-    let ok = reads.read("by", "SELECT v FROM t LIMIT 1", &no_params).unwrap();
+    let ok = reads
+        .read("by", "SELECT v FROM t LIMIT 1", &no_params)
+        .unwrap();
     assert_eq!(ok.rows.len(), 1);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -298,7 +344,9 @@ async fn query_timeout_interrupts_runaway_read() {
         "expected interrupt, got {err:#}"
     );
     // Deadline must be cleared for the reused connection.
-    let ok = reads.read("t", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+    let ok = reads
+        .read("t", "SELECT COUNT(*) FROM t", &no_params)
+        .unwrap();
     assert_eq!(ok.rows[0][0], Value::from(0));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -324,7 +372,10 @@ async fn query_timeout_interrupts_runaway_write_and_writer_recovers() {
         .unwrap();
     let runaway = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) \
                    INSERT INTO t(id) SELECT x FROM c";
-    let err = writes.submit("t", runaway.into(), vec![]).await.unwrap_err();
+    let err = writes
+        .submit("t", runaway.into(), vec![])
+        .await
+        .unwrap_err();
     assert!(
         format!("{err:#}").to_lowercase().contains("interrupt"),
         "expected interrupt, got {err:#}"
@@ -400,7 +451,11 @@ async fn group_commit_isolates_failing_writes() {
     let writes = WriteRegistry::test_registry(root.clone());
     let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
     writes
-        .submit("g", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "g",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     // Mixed traffic: a queue group must commit every good statement and
@@ -410,9 +465,11 @@ async fn group_commit_isolates_failing_writes() {
         let w = writes.clone();
         handles.push(tokio::spawn(async move {
             let res = if i % 2 == 0 {
-                w.submit("g", format!("INSERT INTO t(v) VALUES('v{i}')"), vec![]).await
+                w.submit("g", format!("INSERT INTO t(v) VALUES('v{i}')"), vec![])
+                    .await
             } else {
-                w.submit("g", "INSERT INTO nope(v) VALUES('x')".into(), vec![]).await
+                w.submit("g", "INSERT INTO nope(v) VALUES('x')".into(), vec![])
+                    .await
             };
             (i, res)
         }));
@@ -420,13 +477,15 @@ async fn group_commit_isolates_failing_writes() {
     for h in handles {
         let (i, res) = h.await.unwrap();
         if i % 2 == 0 {
-            assert!(res.is_ok(), "good write {i} failed: {res:?}", );
+            assert!(res.is_ok(), "good write {i} failed: {res:?}",);
         } else {
             assert!(res.is_err(), "write into a missing table must fail");
         }
     }
     let no_params: Vec<Value> = vec![];
-    let r = reads.read("g", "SELECT COUNT(*) FROM t", &no_params).unwrap();
+    let r = reads
+        .read("g", "SELECT COUNT(*) FROM t", &no_params)
+        .unwrap();
     assert_eq!(r.rows[0][0], Value::from(20), "good writes all committed");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -466,7 +525,11 @@ async fn read_existence_check_is_cached_and_invalidated() {
     let no_params: Vec<Value> = vec![];
     assert!(reads.read("later", "SELECT 1", &no_params).is_err());
     writes
-        .submit("later", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+        .submit(
+            "later",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     // Now cached as existing: repeated reads still work.
@@ -552,10 +615,7 @@ fn json_params_cover_every_binding_shape() {
     // A bad blob prefix is just text, never an error.
     assert_eq!(v(Value::from("base64:@@@")), V::Text("base64:@@@".into()));
     // Nested JSON binds as compact JSON text.
-    assert_eq!(
-        v(serde_json::json!({"a": 1})),
-        V::Text("{\"a\":1}".into())
-    );
+    assert_eq!(v(serde_json::json!({"a": 1})), V::Text("{\"a\":1}".into()));
     assert_eq!(v(serde_json::json!([1, 2])), V::Text("[1,2]".into()));
 }
 
@@ -580,7 +640,11 @@ async fn nulls_blobs_and_reals_survive_a_read() {
     let writes = WriteRegistry::test_registry(root.clone());
     let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
     writes
-        .submit("ty", "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(), vec![])
+        .submit(
+            "ty",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     let no_params: Vec<Value> = vec![];
@@ -615,7 +679,9 @@ async fn hash_password_function_is_registered_for_the_users_db() {
         .await
         .unwrap();
     assert_eq!(w.rows_affected, 1);
-    let r = reads.read("#users", "SELECT name FROM u", &no_params).unwrap();
+    let r = reads
+        .read("#users", "SELECT name FROM u", &no_params)
+        .unwrap();
     let hash = r.rows[0][0].as_str().unwrap().to_string();
     assert!(users::verify_password("secret", &hash));
     let _ = std::fs::remove_dir_all(&root);
@@ -686,7 +752,11 @@ async fn a_connection_checked_out_when_its_shard_is_evicted_is_closed() {
     // Evicted (what db_drop does) while this read was in flight.
     reads.inner.write().unwrap().remove("g");
     guard.release(conn);
-    assert_eq!(reads.pooled_count("g"), 0, "the handle was closed, not pooled");
+    assert_eq!(
+        reads.pooled_count("g"),
+        0,
+        "the handle was closed, not pooled"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -756,7 +826,10 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
     // Slot whose writer thread is gone: the send fails.
     let (tx, rx) = mpsc::channel();
     drop(rx);
-    reg.inner.lock().unwrap().insert("gone".into(), Slot::Active(tx));
+    reg.inner
+        .lock()
+        .unwrap()
+        .insert("gone".into(), Slot::Active(tx));
     let err = reg
         .submit("gone", "SELECT 1".into(), vec![])
         .await
@@ -774,7 +847,10 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
         .submit("dropper", "SELECT 1".into(), vec![])
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("write worker dropped"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("write worker dropped"),
+        "{err:#}"
+    );
 
     let (tx, rx) = mpsc::channel::<WriteReq>();
     std::thread::spawn(move || for _job in rx {});
@@ -786,7 +862,10 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
         .submit_batch("dropper2", vec![WriteStmt::new("SELECT 1".into(), vec![])])
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("write worker dropped"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("write worker dropped"),
+        "{err:#}"
+    );
 
     // A batch sent to a dead writer's channel fails the same way.
     let (tx, rx) = mpsc::channel();
@@ -820,14 +899,25 @@ async fn a_write_with_the_wrong_number_of_params_fails_fast() {
     let (root, _paths) = temp_paths("arity");
     let writes = WriteRegistry::test_registry(root.clone());
     writes
-        .submit("a", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "a",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     let err = writes
-        .submit("a", "INSERT INTO t(v) VALUES('x')".into(), vec![Value::from(1)])
+        .submit(
+            "a",
+            "INSERT INTO t(v) VALUES('x')".into(),
+            vec![Value::from(1)],
+        )
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("param count mismatch"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("param count mismatch"),
+        "{err:#}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -873,9 +963,7 @@ async fn a_deferred_foreign_key_violation_fails_the_commit() {
         "{err:#}"
     );
     let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
-    let r = reads
-        .read("f", "SELECT COUNT(*) FROM child", &[])
-        .unwrap();
+    let r = reads.read("f", "SELECT COUNT(*) FROM child", &[]).unwrap();
     assert_eq!(r.rows[0][0], Value::from(0), "the group was rolled back");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -922,7 +1010,10 @@ fn a_reopen_that_cannot_open_is_reported() {
         "t",
         jobs,
     );
-    assert!(rx.try_recv().unwrap().is_err(), "the poison error is reported");
+    assert!(
+        rx.try_recv().unwrap().is_err(),
+        "the poison error is reported"
+    );
     let _ = std::fs::remove_dir_all(&good);
     let _ = std::fs::remove_dir_all(&broken);
 }
@@ -1007,7 +1098,11 @@ async fn a_malformed_database_poisons_the_group_and_reopens_the_writer() {
     let (root, paths) = temp_paths("poison");
     let writes = WriteRegistry::test_registry(root.clone());
     writes
-        .submit("p", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "p",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     for i in 0..40 {
@@ -1067,13 +1162,21 @@ async fn the_writer_checks_the_wal_once_per_sixteen_groups() {
     let (root, _paths) = temp_paths("walcheck");
     let writes = WriteRegistry::test_registry(root.clone());
     writes
-        .submit("w", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(), vec![])
+        .submit(
+            "w",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".into(),
+            vec![],
+        )
         .await
         .unwrap();
     // One big commit grows the WAL past the checkpoint threshold; the
     // writer must then checkpoint once its group counter hits 16.
     writes
-        .submit("w", "INSERT INTO t(v) VALUES(?1)".into(), vec![Value::from("x".repeat(5 * 1024 * 1024))])
+        .submit(
+            "w",
+            "INSERT INTO t(v) VALUES(?1)".into(),
+            vec![Value::from("x".repeat(5 * 1024 * 1024))],
+        )
         .await
         .unwrap();
     for i in 0..20 {

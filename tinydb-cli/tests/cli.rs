@@ -72,7 +72,11 @@ fn an_empty_store_says_how_to_add_a_server() {
     let dir = root("empty-list");
     let out = cli(&dir, &["server", "list"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("no servers saved"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("no servers saved"),
+        "{}",
+        stdout(&out)
+    );
     assert!(stdout(&out).contains("server add"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -130,12 +134,19 @@ fn a_failed_server_add_saves_nothing() {
             "--insecure",
         ],
     );
-    assert!(!out.status.success(), "adding an unreachable server must fail");
+    assert!(
+        !out.status.success(),
+        "adding an unreachable server must fail"
+    );
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
 
     // Nothing may be left behind: a broken profile would break every later run.
     let out = cli(&dir, &["server", "list"]);
-    assert!(stdout(&out).contains("no servers saved"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("no servers saved"),
+        "{}",
+        stdout(&out)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -146,8 +157,17 @@ fn without_a_certificate_the_error_says_what_to_do() {
     let out = cli(
         &dir,
         &[
-            "read", "--db", "shop", "--sql", "SELECT 1", "--host", &host, "--user", "u",
-            "--password", "p",
+            "read",
+            "--db",
+            "shop",
+            "--sql",
+            "SELECT 1",
+            "--host",
+            &host,
+            "--user",
+            "u",
+            "--password",
+            "p",
         ],
     );
     assert!(!out.status.success());
@@ -184,7 +204,10 @@ fn saved_servers_are_listed_shown_defaulted_and_removed() {
     assert!(list.contains('*'), "the default is marked: {list}");
     assert!(list.contains("saved"), "{list}");
     assert!(list.contains("sha256:"), "{list}");
-    assert!(!list.contains("s3cret"), "the password is never printed: {list}");
+    assert!(
+        !list.contains("s3cret"),
+        "the password is never printed: {list}"
+    );
 
     let out = cli(&dir, &["server", "show", "prod"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -192,7 +215,10 @@ fn saved_servers_are_listed_shown_defaulted_and_removed() {
     assert!(show.contains("user:     alice"), "{show}");
     assert!(show.contains("password: (saved)"), "{show}");
     assert!(show.contains("default:  yes"), "{show}");
-    assert!(!show.contains("s3cret"), "the password is never printed: {show}");
+    assert!(
+        !show.contains("s3cret"),
+        "the password is never printed: {show}"
+    );
 
     let out = cli(&dir, &["server", "default", "prod"]);
     assert!(stdout(&out).contains("default server is now 'prod'"));
@@ -211,7 +237,11 @@ fn saved_servers_are_listed_shown_defaulted_and_removed() {
     let out = cli(&dir, &["server", "remove", "prod"]);
     assert!(stdout(&out).contains("removed 'prod'"));
     let out = cli(&dir, &["server", "list"]);
-    assert!(stdout(&out).contains("no servers saved"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("no servers saved"),
+        "{}",
+        stdout(&out)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -247,7 +277,14 @@ fn credentials_are_prompted_when_stdin_is_a_pipe() {
     let out = cli_with_stdin(
         &dir,
         &[
-            "read", "--db", "shop", "--sql", "SELECT 1", "--host", &host, "--insecure",
+            "read",
+            "--db",
+            "shop",
+            "--sql",
+            "SELECT 1",
+            "--host",
+            &host,
+            "--insecure",
         ],
         "alice\ns3cret\n",
     );
@@ -255,7 +292,10 @@ fn credentials_are_prompted_when_stdin_is_a_pipe() {
     let err = stderr(&out);
     assert!(err.contains("Username for 127.0.0.1"), "{err}");
     assert!(err.contains("Password for alice@"), "{err}");
-    assert!(!err.contains("s3cret"), "the password is never echoed: {err}");
+    assert!(
+        !err.contains("s3cret"),
+        "the password is never echoed: {err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -266,8 +306,18 @@ fn an_unreachable_server_reports_a_connection_error_on_stderr_only() {
     let out = cli(
         &dir,
         &[
-            "read", "--db", "shop", "--sql", "SELECT 1", "--host", &host, "--user", "u",
-            "--password", "p", "--insecure",
+            "read",
+            "--db",
+            "shop",
+            "--sql",
+            "SELECT 1",
+            "--host",
+            &host,
+            "--user",
+            "u",
+            "--password",
+            "p",
+            "--insecure",
         ],
     );
     assert!(!out.status.success());
@@ -278,6 +328,10 @@ fn an_unreachable_server_reports_a_connection_error_on_stderr_only() {
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     // --insecure must not pin or save anything.
     let out = cli(&dir, &["server", "list"]);
-    assert!(stdout(&out).contains("no servers saved"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("no servers saved"),
+        "{}",
+        stdout(&out)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

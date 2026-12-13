@@ -1,0 +1,1 @@
+{"id":2,"op":"write","db":"shop","sql":"INSERT INTO t VALUES(?1)","params":["x\ny"]}

@@ -4,6 +4,9 @@
 //! the same code the `tinydb` binary runs; `main.rs` is only the startup
 //! shell (flags, banner, signals).
 
+// No `unsafe` in this crate: the one FFI use (flock) moved to `std`.
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "backup")]
 pub mod backup;
 pub mod boot;
