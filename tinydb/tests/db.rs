@@ -13,6 +13,7 @@ use tinydb::db::{
     WriteResult, WriteStmt, arm_deadline, batch_outcome, ensure_autocommit, join_writer,
     json_to_tosql, one_outcome, open_read_conn, run_group, single_statement, truncate_sql,
 };
+use tinydb::dbadmin::remove_db_files;
 use tinydb::paths::TinyPaths;
 use tinydb::stats::Stats;
 use tinydb::users;
@@ -538,7 +539,10 @@ async fn read_existence_check_is_cached_and_invalidated() {
     assert!(reads.known.read().unwrap().contains("later"));
     // Eviction (what db_drop calls) must forget it again.
     reads.evict("later");
-    std::fs::remove_file(paths.db_path("later").unwrap()).unwrap();
+    // Windows blocks deleting a file an open SQLite handle still holds, so
+    // close the writer first, exactly like db_drop does.
+    writes.close_db("later").unwrap();
+    remove_db_files(&paths.db_path("later").unwrap()).unwrap();
     assert!(reads.read("later", "SELECT 1", &no_params).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -723,7 +727,9 @@ async fn a_vanished_database_is_forgotten_by_the_pool() {
         .clear();
     // Delete behind the pool's back: the cached "exists" must not be
     // trusted, and the entry is dropped so the next call re-stats.
-    std::fs::remove_file(paths.db_path("v").unwrap()).unwrap();
+    // The writer holds the file open on Windows, so close it first.
+    writes.close_db("v").unwrap();
+    remove_db_files(&paths.db_path("v").unwrap()).unwrap();
     assert!(reads.read("v", "SELECT * FROM t", &no_params).is_err());
     assert!(!reads.known.read().unwrap().contains("v"));
     let _ = std::fs::remove_dir_all(&root);
