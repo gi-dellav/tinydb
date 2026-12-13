@@ -394,13 +394,6 @@ fn check_fingerprint(expected: Option<&str>, actual: &str) -> anyhow::Result<()>
 mod tests {
     use super::*;
 
-    fn gates(read_only: bool, allow_admin: bool) -> Gates {
-        Gates {
-            read_only,
-            allow_admin,
-        }
-    }
-
     #[test]
     fn splits_host_and_port() {
         assert_eq!(
@@ -433,10 +426,219 @@ mod tests {
         assert!(err.to_string().contains("mismatch"), "{err}");
     }
 
+    /// Base args that need no network: `--insecure` plus a full identity.
+    fn base() -> Args {
+        Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+        ])
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinydb-mcp-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A port nothing listens on: bind one, then let it go.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn read_only_and_allow_admin_are_contradictory() {
+        let mut a = base();
+        a.read_only = true;
+        a.allow_admin = true;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("contradict"), "{err}");
+
+        let mut a = base();
+        a.read_only = true;
+        assert!(Config::resolve(a).await.is_ok(), "--read-only alone is fine");
+        let mut a = base();
+        a.allow_admin = true;
+        assert!(Config::resolve(a).await.is_ok(), "--allow-admin alone is fine");
+    }
+
+    #[tokio::test]
+    async fn zero_limits_are_refused() {
+        let mut a = base();
+        a.max_rows = 0;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("--max-rows must be at least 1"), "{err}");
+
+        let mut a = base();
+        a.max_batch = 0;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("--max-batch must be at least 1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn password_and_password_file_are_exclusive() {
+        let mut a = base();
+        a.password_file = Some(PathBuf::from("/nonexistent/pw"));
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("not both"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_certificate_is_pinned_and_wins_over_the_host_flag_split() {
+        let dir = temp_dir("trust-cert");
+        let path = dir.join("cert.pem");
+        std::fs::write(
+            &path,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let mut a = base();
+        a.insecure = false;
+        a.trust_cert = Some(path.clone());
+        a.host = Some("db.lan:5000".into());
+        let (cfg, _) = Config::resolve(a).await.unwrap();
+        assert_eq!(cfg.target.host, "db.lan");
+        assert_eq!(cfg.target.port, 5000);
+        assert_eq!(
+            cfg.target.credentials,
+            Some(super::Identity {
+                user: "alice".into(),
+                password: "pw".into()
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unsplit_host_keeps_the_default_port() {
+        let dir = temp_dir("host-only");
+        let path = dir.join("cert.pem");
+        std::fs::write(
+            &path,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let mut a = base();
+        a.insecure = false;
+        a.trust_cert = Some(path);
+        a.host = Some("db.lan".into());
+        let (cfg, _) = Config::resolve(a).await.unwrap();
+        assert_eq!(cfg.target.host, "db.lan");
+        assert_eq!(cfg.target.port, DEFAULT_PORT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cert_file_that_is_not_a_pem_is_refused() {
+        let dir = temp_dir("bad-pem");
+        let path = dir.join("cert.pem");
+        std::fs::write(&path, "openssl output I forgot to convert\n").unwrap();
+        let mut a = base();
+        a.insecure = false;
+        a.trust_cert = Some(path);
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("does not contain a PEM certificate"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetching_a_certificate_from_a_dead_server_names_the_step() {
+        let mut a = base();
+        a.insecure = false;
+        a.port = Some(closed_port());
+        a.fetch_cert = true;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("fetch certificate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_local_server_certificate_is_the_last_resort() {
+        let Some(_local) = default_cert_path().filter(|p| p.exists()) else {
+            // No local server certificate on this host: `resolve` must bail
+            // instead, which the binary-level test covers.
+            let mut a = base();
+            a.insecure = false;
+            let err = Config::resolve(a).await.unwrap_err().to_string();
+            assert!(err.contains("no pinned certificate"), "{err}");
+            assert!(err.contains("--trust-cert"), "{err}");
+            return;
+        };
+        let mut a = base();
+        a.insecure = false;
+        let (cfg, transport) = Config::resolve(a).await.unwrap();
+        assert_eq!(transport, Transport::Stdio);
+        assert_eq!(cfg.target.host, "127.0.0.1");
+        assert_eq!(cfg.target.port, DEFAULT_PORT);
+    }
+
     #[test]
-    fn read_only_and_allow_admin_are_contradictory() {
-        // The check lives in resolve(); assert the invariant it guards.
-        assert!(gates(true, true).read_only && gates(true, true).allow_admin);
+    fn arg_helpers_split_the_host_the_same_way() {
+        let mut a = Args::parse_from(["tinydb-mcp"]);
+        a.user = Some("alice".into());
+        a.password = Some("pw".into());
+        assert_eq!(a.host_string(), "127.0.0.1");
+        assert_eq!(a.port_or_default(), DEFAULT_PORT);
+
+        let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:5000"]);
+        assert_eq!(a.host_string(), "db.lan");
+        assert_eq!(a.port_or_default(), 5000);
+
+        let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:5000", "--port", "6000"]);
+        assert_eq!(a.host_string(), "db.lan");
+        assert_eq!(a.port_or_default(), 6000, "--port wins over the host:port tail");
+
+        let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:x"]);
+        assert_eq!(a.host_string(), "db.lan:x");
+        assert_eq!(a.port_or_default(), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn host_port_splitting_has_no_surprises() {
+        assert_eq!(split_host_port(":5000"), (Some(":5000".into()), None));
+        assert_eq!(split_host_port("db.lan:70000"), (Some("db.lan:70000".into()), None));
+        assert_eq!(split_host_port("::1"), (Some("::1".into()), None));
+        assert_eq!(split_host_port(""), (Some(String::new()), None));
+        assert_eq!(
+            split_host_port("127.0.0.1:1"),
+            (Some("127.0.0.1".into()), Some(1))
+        );
+    }
+
+    #[test]
+    fn colon_separated_fingerprints_compare_equal() {
+        assert!(check_fingerprint(Some("sha256:00:11:aa"), "sha256:0011aa").is_ok());
+        assert!(check_fingerprint(Some(" 0011AA "), "sha256:0011aa").is_ok());
+    }
+
+    #[test]
+    fn the_password_file_uses_the_first_line_only() {
+        let dir = temp_dir("crlf-pw");
+        let path = dir.join("pw");
+        std::fs::write(&path, "s3cret\r\nignored\n").unwrap();
+        assert_eq!(read_password_file(&path).unwrap(), "s3cret");
+
+        let path = dir.join("empty");
+        std::fs::write(&path, "\n\n").unwrap();
+        let err = read_password_file(&path).unwrap_err().to_string();
+        assert!(err.contains("is empty"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_default_cert_path_lives_under_the_root() {
+        let Some(path) = default_cert_path() else {
+            return; // No HOME: nothing to assert.
+        };
+        assert!(path.ends_with("certs/cert.pem"), "{}", path.display());
     }
 
     #[tokio::test]

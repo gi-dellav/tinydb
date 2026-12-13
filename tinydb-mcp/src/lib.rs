@@ -47,13 +47,80 @@ pub async fn run(config: Config, transport: Transport) -> anyhow::Result<()> {
 }
 
 async fn serve_stdio(server: TinyDb) -> anyhow::Result<()> {
-    eprintln!(
-        "tinydb-mcp {}: stdio transport, read_only={}, allow_admin={}",
-        env!("CARGO_PKG_VERSION"),
-        server.gates().read_only,
-        server.gates().allow_admin
-    );
+    eprint!("{}", startup_banner(&server));
     let running = server.serve(stdio()).await.context("MCP handshake")?;
     running.waiting().await.context("MCP session")?;
     Ok(())
+}
+
+/// What this server announces at startup: on stderr, because stdout is the MCP
+/// wire in stdio mode.
+fn startup_banner(server: &TinyDb) -> String {
+    let gates = server.gates();
+    format!(
+        "tinydb-mcp {}: stdio transport, read_only={}, allow_admin={}\n",
+        env!("CARGO_PKG_VERSION"),
+        gates.read_only,
+        gates.allow_admin
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Gates, Limits, Target};
+    use std::time::Duration;
+
+    /// A config for a server that never connects: these tests stop before there
+    /// is any transport or socket.
+    fn config(gates: Gates) -> Config {
+        Config {
+            target: Target {
+                host: "127.0.0.1".into(),
+                port: 4777,
+                tls: Arc::new(tinydb_client_lib::pinned::insecure_config()),
+                credentials: None,
+                max_sessions: 4,
+            },
+            gates,
+            limits: Limits {
+                max_rows: 10,
+                max_batch: 10,
+                read_timeout: Duration::from_secs(1),
+                write_timeout: Duration::from_secs(1),
+            },
+        }
+    }
+
+    fn gates(read_only: bool, allow_admin: bool) -> Gates {
+        Gates {
+            read_only,
+            allow_admin,
+        }
+    }
+
+    #[test]
+    fn the_banner_reports_the_version_and_the_gates() {
+        let config = config(gates(true, false));
+        let backend = Arc::new(Backend::new(config.target.clone()));
+        let server = TinyDb::new(Arc::new(config), backend);
+        let banner = startup_banner(&server);
+        assert!(banner.starts_with("tinydb-mcp "), "{banner}");
+        assert!(banner.contains(env!("CARGO_PKG_VERSION")), "{banner}");
+        assert!(banner.contains("stdio transport"), "{banner}");
+        assert!(banner.contains("read_only=true"), "{banner}");
+        assert!(banner.contains("allow_admin=false"), "{banner}");
+        assert!(banner.ends_with('\n'), "one line: {banner}");
+    }
+
+    #[cfg(not(feature = "http"))]
+    #[tokio::test]
+    async fn http_mode_without_the_feature_is_a_clear_error() {
+        let err = run(config(gates(false, false)), Transport::Http("127.0.0.1:0".into()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`http` feature"), "{err}");
+        assert!(err.contains("cargo build --features http"), "{err}");
+    }
 }

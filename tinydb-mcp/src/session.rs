@@ -559,6 +559,65 @@ mod tests {
         assert_eq!(read.params.as_ref().unwrap()[0], json!("x' OR 1=1 --"));
     }
 
+    #[tokio::test]
+    async fn closing_the_backend_drops_every_session() {
+        // Two identities, one connection each, then a clean shutdown: the next
+        // call must log in again rather than reuse a closed socket.
+        let (a, _) = script("Admin", vec![Response::ok(0), Response::ok(0)]);
+        let (b, _) = script("Standard", vec![Response::ok(0)]);
+        let (a_again, _) = script("Admin", vec![Response::ok(0)]);
+        let (b_again, _) = script("Standard", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![a, b, a_again, b_again]);
+        let alice = identity();
+        let bob = Identity {
+            user: "bob".into(),
+            password: "pw".into(),
+        };
+
+        backend
+            .run(&alice, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        backend
+            .run(&bob, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.connect_count(), 2);
+        assert_eq!(backend.role(&alice).as_deref(), Some("Admin"));
+        assert_eq!(backend.role(&bob).as_deref(), Some("Standard"));
+
+        backend.close().await;
+
+        backend
+            .run(&alice, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        backend
+            .run(&bob, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.connect_count(), 4, "both sessions were reopened");
+    }
+
+    #[tokio::test]
+    async fn closing_an_idle_backend_is_a_no_op() {
+        let backend = Backend::with_fake(target(), vec![]);
+        backend.close().await;
+        backend.close().await;
+        assert_eq!(backend.connect_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_a_connection_to_hand_out_says_so() {
+        let backend = Backend::with_fake(target(), vec![]);
+        let err = backend
+            .run(&identity(), stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no fake connection left"), "{err}");
+        assert!(backend.role(&identity()).is_none());
+    }
+
     #[test]
     fn session_cache_is_capped() {
         let backend = Backend::with_fake(target(), vec![]);

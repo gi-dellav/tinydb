@@ -1,4 +1,6 @@
-use std::io::{BufRead, IsTerminal, Write as _};
+use std::io::{BufRead, IsTerminal, Write};
+
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
@@ -284,7 +286,8 @@ async fn main() -> anyhow::Result<()> {
 
     let as_json = cli.json;
     let command = cli.command;
-    let result = execute(&mut client, command, as_json).await;
+    let mut out = std::io::stdout();
+    let result = execute(&mut client, command, as_json, &mut out).await;
     // Best-effort TLS close_notify so the server sees a clean disconnect
     // instead of "peer closed connection without sending TLS close_notify".
     if let Err(e) = client.close().await {
@@ -661,27 +664,36 @@ fn short_fingerprint(fingerprint: &str) -> String {
 // Command execution
 // ---------------------------------------------------------------------------
 
-async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow::Result<()> {
+async fn execute<S, W>(
+    client: &mut Client<S>,
+    command: Command,
+    as_json: bool,
+    out: &mut W,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    W: Write,
+{
     match command {
         Command::Read(q) => {
             let sql = sql_or_stdin(q.sql)?;
             let params = parse_params(&q.params)?;
             let resp = client.query(OP_READ, &q.db, &sql, &params).await?;
-            print_read(&resp, as_json)?;
+            print_read(&resp, as_json, out)?;
         }
         Command::Write(q) => {
             let sql = sql_or_stdin(q.sql)?;
             let params = parse_params(&q.params)?;
             let resp = client.query(OP_WRITE, &q.db, &sql, &params).await?;
-            print_write(&resp, as_json)?;
+            print_write(&resp, as_json, out)?;
         }
         Command::Batch(b) => {
             let sqls = sqls_or_stdin(b.sqls)?;
             let params = parse_params(&b.params)?;
             let resp = client.batch(&b.db, &sqls, &params).await?;
-            print_write(&resp, as_json)?;
+            print_write(&resp, as_json, out)?;
             if !as_json {
-                println!("{} statement(s) committed", sqls.len());
+                writeln!(out, "{} statement(s) committed", sqls.len())?;
             }
         }
         // Handled before connecting.
@@ -689,29 +701,29 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
         Command::Stats => {
             let resp = client.stats().await?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
             } else {
                 let stats = resp.stats.clone().unwrap_or_default();
-                print_stats(&stats)?;
+                print_stats(&stats, out)?;
             }
         }
         Command::Db(d) => match d.command {
             DbCommand::List => {
                 let resp = client.db_list().await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
                     for name in resp.databases.unwrap_or_default() {
-                        println!("{name}");
+                        writeln!(out, "{name}")?;
                     }
                 }
             }
             DbCommand::Create { database } => {
                 let resp = client.db_create(&database).await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
-                    println!("database '{database}' created");
+                    writeln!(out, "database '{database}' created")?;
                 }
             }
             DbCommand::Drop { database, yes } => {
@@ -723,9 +735,9 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                 }
                 let resp = client.db_drop(&database).await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
-                    println!("database '{database}' dropped");
+                    writeln!(out, "database '{database}' dropped")?;
                 }
             }
         },
@@ -733,30 +745,32 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
             BackupCommand::Create { db } => {
                 let resp = client.db_backup(&db).await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
                     match resp.backup {
-                        Some(info) => {
-                            println!("snapshot '{}' of '{db}' ({} bytes)", info.id, info.bytes)
-                        }
-                        None => println!("snapshot of '{db}' created"),
+                        Some(info) => writeln!(
+                            out,
+                            "snapshot '{}' of '{db}' ({} bytes)",
+                            info.id, info.bytes
+                        )?,
+                        None => writeln!(out, "snapshot of '{db}' created")?,
                     }
                 }
             }
             BackupCommand::List { db } => {
                 let resp = client.db_backups(db.as_deref()).await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
-                    print_backups(&resp.backups.unwrap_or_default());
+                    print_backups(&resp.backups.unwrap_or_default(), out);
                 }
             }
             BackupCommand::Delete { db, id } => {
                 let resp = client.db_backup_delete(&db, &id).await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
-                    println!("deleted snapshot '{id}' of '{db}'");
+                    writeln!(out, "deleted snapshot '{id}' of '{db}'")?;
                 }
             }
             BackupCommand::Restore { db, id, yes } => {
@@ -768,15 +782,16 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                 }
                 let resp = client.db_restore(&db, &id).await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
-                    println!("database '{db}' restored from snapshot '{id}'");
+                    writeln!(out, "database '{db}' restored from snapshot '{id}'")?;
                     if let Some(undo) = resp.backup {
-                        println!(
+                        writeln!(
+                            out,
                             "undo: snapshot '{}' holds the data as it was just before \
                              (restore it with `backup restore --db {db} --id {}`)",
                             undo.id, undo.id
-                        );
+                        )?;
                     }
                 }
             }
@@ -791,7 +806,7 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                         &[],
                     )
                     .await?;
-                print_read(&resp, as_json)?;
+                print_read(&resp, as_json, out)?;
             }
             UsersCommand::Add(a) => {
                 if a.role != "Standard" && a.role != "Admin" {
@@ -810,9 +825,9 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                         &[json!(a.username), json!(new_pw), json!(a.role)],
                     )
                     .await?;
-                print_write(&resp, as_json)?;
+                print_write(&resp, as_json, out)?;
                 if !as_json {
-                    println!("user '{}' created with role {}", a.username, a.role);
+                    writeln!(out, "user '{}' created with role {}", a.username, a.role)?;
                 }
             }
             UsersCommand::Remove { username } => {
@@ -825,11 +840,11 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
                     )
                     .await?;
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else if resp.rows_affected.unwrap_or(0) == 0 {
-                    println!("no such user '{username}'");
+                    writeln!(out, "no such user '{username}'")?;
                 } else {
-                    println!("user '{username}' removed");
+                    writeln!(out, "user '{username}' removed")?;
                 }
             }
         },
@@ -841,15 +856,15 @@ async fn execute(client: &mut Client, command: Command, as_json: bool) -> anyhow
 // Output + input helpers
 // ---------------------------------------------------------------------------
 
-fn print_read(resp: &Response, as_json: bool) -> anyhow::Result<()> {
+fn print_read<W: Write>(resp: &Response, as_json: bool, out: &mut W) -> anyhow::Result<()> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(resp)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(resp)?)?;
         return Ok(());
     }
     let cols = resp.columns.clone().unwrap_or_default();
     let rows = resp.rows.clone().unwrap_or_default();
     if cols.is_empty() {
-        println!("(no columns)");
+        writeln!(out, "(no columns)")?;
         return Ok(());
     }
     let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(cell_text).collect()).collect();
@@ -866,44 +881,49 @@ fn print_read(resp: &Response, as_json: bool) -> anyhow::Result<()> {
         .enumerate()
         .map(|(i, c)| format!("{:<w$}", truncate(c, 60), w = widths[i]))
         .collect();
-    println!("{}", header.join(" | "));
+    writeln!(out, "{}", header.join(" | "))?;
     let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-    println!("{}", sep.join("-+-"));
+    writeln!(out, "{}", sep.join("-+-"))?;
     for row in &cells {
         let line: Vec<String> = row
             .iter()
             .enumerate()
             .map(|(i, c)| format!("{:<w$}", truncate(c, 60), w = widths.get(i).copied().unwrap_or(0)))
             .collect();
-        println!("{}", line.join(" | "));
+        writeln!(out, "{}", line.join(" | "))?;
     }
     let n = resp.row_count.unwrap_or(cells.len());
-    println!("({n} row{})", if n == 1 { "" } else { "s" });
+    writeln!(out, "({n} row{})", if n == 1 { "" } else { "s" })?;
     Ok(())
 }
 
-fn print_write(resp: &Response, as_json: bool) -> anyhow::Result<()> {
+fn print_write<W: Write>(resp: &Response, as_json: bool, out: &mut W) -> anyhow::Result<()> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(resp)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(resp)?)?;
         return Ok(());
     }
     let affected = resp.rows_affected.unwrap_or(0);
     let rowid = resp.last_insert_rowid.unwrap_or(0);
-    println!("OK (rows_affected={affected}, last_insert_rowid={rowid})");
+    writeln!(
+        out,
+        "OK (rows_affected={affected}, last_insert_rowid={rowid})"
+    )?;
     Ok(())
 }
 
-fn print_backups(list: &[tinydb_proto_lib::BackupInfo]) {
+fn print_backups<W: Write>(list: &[tinydb_proto_lib::BackupInfo], out: &mut W) {
     if list.is_empty() {
-        println!("no snapshots");
+        let _ = writeln!(out, "no snapshots");
         return;
     }
-    println!(
+    let _ = writeln!(
+        out,
         "{:<24} {:<20} {:>10} {:>10}",
         "ID", "DATABASE", "SIZE", "AGE"
     );
     for b in list {
-        println!(
+        let _ = writeln!(
+            out,
             "{:<24} {:<20} {:>10} {:>10}",
             b.id,
             b.db,
@@ -1006,7 +1026,7 @@ fn sqls_or_stdin(sqls: Vec<String>) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-fn print_stats(s: &Value) -> anyhow::Result<()> {
+fn print_stats<W: Write>(s: &Value, out: &mut W) -> anyhow::Result<()> {
     let int = |p: &[&str]| -> String {
         let mut v = s;
         for k in p {
@@ -1021,23 +1041,33 @@ fn print_stats(s: &Value) -> anyhow::Result<()> {
         }
         v.as_f64().map(|f| format!("{f:.1}ms")).unwrap_or_else(|| "-".into())
     };
-    println!("{:<8} {:>8} {:>7} {:>6} {:>9}", "op", "total", "errors", "slow", "avg");
+    writeln!(
+        out,
+        "{:<8} {:>8} {:>7} {:>6} {:>9}",
+        "op", "total", "errors", "slow", "avg"
+    )?;
     for path in ["reads", "writes", "batches"] {
-        println!(
+        writeln!(
+            out,
             "{:<8} {:>8} {:>7} {:>6} {:>9}",
             path,
             int(&[path, "total"]),
             int(&[path, "errors"]),
             int(&[path, "slow"]),
             avg(&[path, "avg_ms"]),
-        );
+        )?;
     }
-    println!("batches: {} statements committed", int(&["batches", "statements"]));
-    println!(
+    writeln!(
+        out,
+        "batches: {} statements committed",
+        int(&["batches", "statements"])
+    )?;
+    writeln!(
+        out,
         "read_pool: {} hits, {} misses",
         int(&["read_pool", "hits"]),
         int(&["read_pool", "misses"])
-    );
+    )?;
     Ok(())
 }
 
@@ -1174,5 +1204,757 @@ mod tests {
         assert_eq!(human_age(now - 172_800_000), "2d");
         // A clock skew (mtime in the future) must not panic.
         assert_eq!(human_age(now + 60_000), "0s");
+    }
+
+    // -----------------------------------------------------------------------
+    // Command execution against a scripted in-memory tinydb.
+    // -----------------------------------------------------------------------
+
+    use tinydb_proto_lib::{Request, decode_request, encode_response};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<Request>>>;
+
+    /// A scripted tinydb over an in-memory pipe: it answers requests with the
+    /// queued replies in order and records every request it saw.
+    fn script(replies: Vec<Response>) -> (Client<tokio::io::DuplexStream>, Seen) {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let (mut rd, mut wr) = tokio::io::split(server_side);
+        let seen: Seen = std::sync::Arc::default();
+        let recorder = seen.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut rd);
+            let mut pending = replies.into_iter();
+            loop {
+                // Stop once every scripted reply is spent, so the task ends
+                // instead of blocking on a client that holds the pipe open.
+                if pending.len() == 0 {
+                    break;
+                }
+                let mut line = String::new();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let req = decode_request(line.trim_end()).unwrap();
+                let Some(mut reply) = pending.next() else { break };
+                reply.id = req.id;
+                recorder.lock().unwrap().push(req);
+                if wr
+                    .write_all(encode_response(&reply).unwrap().as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (Client::new(client_side), seen)
+    }
+
+    /// Run one command; returns its result, everything it printed and every
+    /// request the scripted server saw.
+    async fn run(
+        command: Command,
+        as_json: bool,
+        replies: Vec<Response>,
+    ) -> (anyhow::Result<()>, String, Vec<Request>) {
+        let (mut client, seen) = script(replies);
+        let mut out = Vec::new();
+        let result = execute(&mut client, command, as_json, &mut out).await;
+        // Every answered request was recorded before its reply was written, so
+        // no waiting is needed here.
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        (result, String::from_utf8(out).unwrap(), seen)
+    }
+
+    fn read(db: &str, sql: &str) -> Command {
+        Command::Read(QueryArgs {
+            db: db.into(),
+            sql: Some(sql.into()),
+            params: vec![],
+        })
+    }
+
+    fn rows_reply(columns: &[&str], rows: Vec<Vec<Value>>) -> Response {
+        let mut ok = Response::ok(0);
+        ok.columns = Some(columns.iter().map(|c| c.to_string()).collect());
+        ok.row_count = Some(rows.len());
+        ok.rows = Some(rows);
+        ok
+    }
+
+    #[tokio::test]
+    async fn read_renders_an_aligned_table() {
+        let ok = rows_reply(
+            &["id", "name"],
+            vec![vec![json!(1), json!("ada")], vec![json!(2), json!("grace")]],
+        );
+        let (result, out, seen) = run(read("shop", "SELECT id, name FROM t"), false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(
+            out, "id | name \n---+------\n1  | ada  \n2  | grace\n(2 rows)\n",
+            "{out}"
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].op, OP_READ);
+        assert_eq!(seen[0].db.as_deref(), Some("shop"));
+        assert_eq!(seen[0].sql.as_deref(), Some("SELECT id, name FROM t"));
+        // No params: the field stays absent, so old servers see the old shape.
+        assert!(seen[0].params.is_none());
+    }
+
+    #[tokio::test]
+    async fn read_truncates_wide_cells_but_keeps_the_count() {
+        let ok = rows_reply(&["payload"], vec![vec![json!("x".repeat(80))]]);
+        let (result, out, _) = run(read("shop", "SELECT payload FROM t"), false, vec![ok]).await;
+        result.unwrap();
+        let cell = out.lines().nth(2).unwrap();
+        assert_eq!(cell.chars().count(), 60, "{cell}");
+        assert!(cell.ends_with('…'), "{cell}");
+        assert_eq!(out.lines().nth(3).unwrap(), "(1 row)");
+    }
+
+    #[tokio::test]
+    async fn read_renders_null_and_nested_values() {
+        let ok = rows_reply(
+            &["n", "doc"],
+            vec![vec![Value::Null, json!({"a": [1, 2]})]],
+        );
+        let (result, out, _) = run(read("shop", "SELECT n, doc FROM t"), false, vec![ok]).await;
+        result.unwrap();
+        assert!(out.contains("NULL"), "{out}");
+        assert!(out.contains(r#"{"a":[1,2]}"#), "{out}");
+    }
+
+    #[tokio::test]
+    async fn read_without_columns_says_so() {
+        let (result, out, _) = run(read("shop", "EXPLAIN SELECT 1"), false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "(no columns)\n");
+    }
+
+    #[tokio::test]
+    async fn read_json_is_the_raw_response() {
+        let ok = rows_reply(&["n"], vec![vec![json!(1)]]);
+        let (result, out, _) = run(read("shop", "SELECT 1"), true, vec![ok]).await;
+        result.unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(parsed["rows"], json!([[1]]));
+    }
+
+    #[tokio::test]
+    async fn server_errors_are_passed_through() {
+        let (result, out, _) = run(
+            read("shop", "SELECT * FROM nope"),
+            false,
+            vec![Response::err(0, "no such table: nope")],
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("no such table"));
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn write_reports_rows_affected_and_rowid() {
+        let mut ok = Response::ok(0);
+        ok.rows_affected = Some(3);
+        ok.last_insert_rowid = Some(7);
+        let command = Command::Write(QueryArgs {
+            db: "shop".into(),
+            sql: Some("UPDATE t SET n = ?1".into()),
+            params: vec!["42".into()],
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(out, "OK (rows_affected=3, last_insert_rowid=7)\n");
+        assert_eq!(seen[0].op, OP_WRITE);
+        assert_eq!(seen[0].params.clone().unwrap(), vec![json!(42)]);
+    }
+
+    #[tokio::test]
+    async fn write_json_is_the_raw_response() {
+        let mut ok = Response::ok(0);
+        ok.rows_affected = Some(1);
+        let command = Command::Write(QueryArgs {
+            db: "shop".into(),
+            sql: Some("DELETE FROM t".into()),
+            params: vec![],
+        });
+        let (result, out, _) = run(command, true, vec![ok]).await;
+        result.unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["rows_affected"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn batch_sends_every_statement_in_one_request() {
+        let mut ok = Response::ok(0);
+        ok.statements = Some(2);
+        ok.rows_affected = Some(2);
+        let command = Command::Batch(BatchArgs {
+            db: "shop".into(),
+            sqls: vec!["INSERT INTO t VALUES(?1)".into(), "UPDATE t SET n = 0".into()],
+            params: vec!["7".into()],
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert!(out.ends_with("2 statement(s) committed\n"), "{out}");
+        assert_eq!(seen.len(), 1, "one request, one transaction");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_WRITE_BATCH);
+        assert_eq!(seen[0].sqls.clone().unwrap().len(), 2);
+        assert_eq!(seen[0].params.clone().unwrap(), vec![json!(7)]);
+    }
+
+    #[tokio::test]
+    async fn batch_json_does_not_add_the_summary_line() {
+        let mut ok = Response::ok(0);
+        ok.statements = Some(1);
+        let command = Command::Batch(BatchArgs {
+            db: "shop".into(),
+            sqls: vec!["INSERT INTO t VALUES(1)".into()],
+            params: vec![],
+        });
+        let (result, out, _) = run(command, true, vec![ok]).await;
+        result.unwrap();
+        assert!(!out.contains("committed"), "{out}");
+        assert!(serde_json::from_str::<Value>(&out).is_ok(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn stats_render_counters_and_averages() {
+        let mut ok = Response::ok(0);
+        ok.stats = Some(json!({
+            "reads": {"total": 3, "errors": 0, "slow": 1, "avg_ms": 1.25},
+            "writes": {"total": 1, "errors": 0, "slow": 0, "avg_ms": 2.0},
+            "batches": {"total": 1, "errors": 0, "slow": 0, "avg_ms": 3.5, "statements": 2},
+            "read_pool": {"hits": 4, "misses": 1}
+        }));
+        let (result, out, seen) = run(Command::Stats, false, vec![ok]).await;
+        result.unwrap();
+        assert!(out.contains("1.2ms"), "{out}");
+        assert!(out.contains("2.0ms"), "{out}");
+        assert!(out.contains("batches: 2 statements committed"), "{out}");
+        assert!(out.contains("read_pool: 4 hits, 1 misses"), "{out}");
+        assert_eq!(out.lines().count(), 6, "{out}");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_STATS);
+    }
+
+    #[tokio::test]
+    async fn stats_without_payload_render_dashes() {
+        let (result, out, _) = run(Command::Stats, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert!(out.contains("batches: - statements committed"), "{out}");
+        assert!(out.contains("read_pool: - hits, - misses"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn stats_json_is_the_raw_response() {
+        let (result, out, _) = run(Command::Stats, true, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert!(serde_json::from_str::<Value>(&out).is_ok(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn db_list_prints_one_name_per_line() {
+        let mut ok = Response::ok(0);
+        ok.databases = Some(vec!["blog".into(), "shop".into()]);
+        let command = Command::Db(DbArgs {
+            command: DbCommand::List,
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(out, "blog\nshop\n");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_LIST);
+    }
+
+    #[tokio::test]
+    async fn db_create_and_drop_report_their_effect() {
+        let create = Command::Db(DbArgs {
+            command: DbCommand::Create {
+                database: "shop".into(),
+            },
+        });
+        let (result, out, seen) = run(create, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "database 'shop' created\n");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_CREATE);
+        assert_eq!(seen[0].db.as_deref(), Some("shop"));
+
+        let drop = Command::Db(DbArgs {
+            command: DbCommand::Drop {
+                database: "shop".into(),
+                yes: true,
+            },
+        });
+        let (result, out, seen) = run(drop, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "database 'shop' dropped\n");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_DROP);
+    }
+
+    #[tokio::test]
+    async fn db_commands_honour_json() {
+        let mut ok = Response::ok(0);
+        ok.databases = Some(vec!["shop".into()]);
+        let command = Command::Db(DbArgs {
+            command: DbCommand::List,
+        });
+        let (result, out, _) = run(command, true, vec![ok]).await;
+        result.unwrap();
+        assert!(out.contains("\"databases\""), "{out}");
+    }
+
+    fn snapshot(id: &str, db: &str, bytes: u64, created_ms: u64) -> tinydb_proto_lib::BackupInfo {
+        tinydb_proto_lib::BackupInfo {
+            id: id.into(),
+            db: db.into(),
+            bytes,
+            created_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_create_reports_the_snapshot() {
+        let mut ok = Response::ok(0);
+        ok.backup = Some(Box::new(snapshot("b1", "shop", 2048, 0)));
+        let command = Command::Backup(BackupArgs {
+            command: BackupCommand::Create { db: "shop".into() },
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(out, "snapshot 'b1' of 'shop' (2048 bytes)\n");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_BACKUP);
+        assert_eq!(seen[0].backup, None, "create names no snapshot id");
+    }
+
+    #[tokio::test]
+    async fn backup_create_without_details_still_reports_success() {
+        let command = Command::Backup(BackupArgs {
+            command: BackupCommand::Create { db: "shop".into() },
+        });
+        let (result, out, _) = run(command, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "snapshot of 'shop' created\n");
+    }
+
+    #[tokio::test]
+    async fn backup_list_renders_a_table_or_says_none() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut ok = Response::ok(0);
+        ok.backups = Some(vec![snapshot("b1", "shop", 5_242_880, now - 90_000)]);
+        let command = Command::Backup(BackupArgs {
+            command: BackupCommand::List {
+                db: Some("shop".into()),
+            },
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert!(out.starts_with("ID "), "{out}");
+        assert!(out.contains("b1"), "{out}");
+        assert!(out.contains("5.0 MiB"), "{out}");
+        assert!(out.contains("1m"), "{out}");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_BACKUPS);
+        assert_eq!(seen[0].db.as_deref(), Some("shop"));
+
+        let (result, out, _) = run(
+            Command::Backup(BackupArgs {
+                command: BackupCommand::List { db: None },
+            }),
+            false,
+            vec![Response::ok(0)],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(out, "no snapshots\n");
+    }
+
+    #[tokio::test]
+    async fn backup_delete_and_restore_name_the_snapshot() {
+        let delete = Command::Backup(BackupArgs {
+            command: BackupCommand::Delete {
+                db: "shop".into(),
+                id: "b1".into(),
+            },
+        });
+        let (result, out, seen) = run(delete, false, vec![Response::ok(0)]).await;
+        result.unwrap();
+        assert_eq!(out, "deleted snapshot 'b1' of 'shop'\n");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_BACKUP_DELETE);
+        assert_eq!(seen[0].backup.as_deref(), Some("b1"));
+
+        let mut ok = Response::ok(0);
+        ok.backup = Some(Box::new(snapshot("undo-9", "shop", 1, 0)));
+        let restore = Command::Backup(BackupArgs {
+            command: BackupCommand::Restore {
+                db: "shop".into(),
+                id: "b1".into(),
+                yes: true,
+            },
+        });
+        let (result, out, seen) = run(restore, false, vec![ok]).await;
+        result.unwrap();
+        assert!(out.contains("restored from snapshot 'b1'"), "{out}");
+        assert!(out.contains("undo: snapshot 'undo-9'"), "{out}");
+        assert_eq!(seen[0].op, tinydb_proto_lib::OP_DB_RESTORE);
+        assert_eq!(seen[0].backup.as_deref(), Some("b1"));
+    }
+
+    #[tokio::test]
+    async fn users_list_queries_the_users_database() {
+        let ok = rows_reply(
+            &["username", "role"],
+            vec![vec![json!("alice"), json!("Admin")]],
+        );
+        let command = Command::Users(UsersArgs {
+            command: UsersCommand::List,
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert!(out.contains("alice"), "{out}");
+        assert_eq!(seen[0].op, OP_READ);
+        assert_eq!(seen[0].db.as_deref(), Some("#users"));
+        assert!(seen[0].sql.as_deref().unwrap().contains("FROM users"));
+    }
+
+    #[tokio::test]
+    async fn users_add_binds_the_credentials() {
+        let mut ok = Response::ok(0);
+        ok.rows_affected = Some(1);
+        ok.last_insert_rowid = Some(2);
+        let command = Command::Users(UsersArgs {
+            command: UsersCommand::Add(AddUserArgs {
+                username: "bob".into(),
+                role: "Admin".into(),
+                new_password: Some("s3cret".into()),
+            }),
+        });
+        let (result, out, seen) = run(command, false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "OK (rows_affected=1, last_insert_rowid=2)\nuser 'bob' created with role Admin\n"
+        );
+        assert_eq!(seen[0].op, OP_WRITE);
+        assert_eq!(seen[0].db.as_deref(), Some("#users"));
+        assert!(seen[0].sql.as_deref().unwrap().contains("hash_password(?2)"));
+        assert_eq!(
+            seen[0].params.clone().unwrap(),
+            vec![json!("bob"), json!("s3cret"), json!("Admin")],
+            "no value reaches the SQL text"
+        );
+    }
+
+    #[tokio::test]
+    async fn users_add_rejects_an_unknown_role_before_connecting() {
+        let command = Command::Users(UsersArgs {
+            command: UsersCommand::Add(AddUserArgs {
+                username: "bob".into(),
+                role: "Root".into(),
+                new_password: Some("pw".into()),
+            }),
+        });
+        let (result, _, seen) = run(command, false, vec![Response::ok(0)]).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("role must be Standard or Admin")
+        );
+        assert!(seen.is_empty(), "nothing was sent to the server");
+    }
+
+    #[tokio::test]
+    async fn users_remove_reports_whether_a_row_went() {
+        let remove = || {
+            Command::Users(UsersArgs {
+                command: UsersCommand::Remove {
+                    username: "bob".into(),
+                },
+            })
+        };
+        let mut ok = Response::ok(0);
+        ok.rows_affected = Some(1);
+        let (result, out, seen) = run(remove(), false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(out, "user 'bob' removed\n");
+        assert_eq!(seen[0].db.as_deref(), Some("#users"));
+        assert_eq!(seen[0].params.clone().unwrap(), vec![json!("bob")]);
+
+        let mut ok = Response::ok(0);
+        ok.rows_affected = Some(0);
+        let (result, out, _) = run(remove(), false, vec![ok]).await;
+        result.unwrap();
+        assert_eq!(out, "no such user 'bob'\n");
+    }
+
+    #[tokio::test]
+    async fn the_server_command_is_a_no_op_here() {
+        let command = Command::Server(ServerArgs {
+            command: ServerCommand::List,
+        });
+        let (result, out, seen) = run(command, false, vec![]).await;
+        result.unwrap();
+        assert_eq!(out, "");
+        assert!(seen.is_empty(), "no connection is used for `server`");
+    }
+
+    #[tokio::test]
+    async fn json_output_is_the_raw_response_for_every_command() {
+        let add_user = |role: &str| {
+            Command::Users(UsersArgs {
+                command: UsersCommand::Add(AddUserArgs {
+                    username: "bob".into(),
+                    role: role.into(),
+                    new_password: Some("pw".into()),
+                }),
+            })
+        };
+        let commands = vec![
+            read("shop", "SELECT 1"),
+            Command::Write(QueryArgs {
+                db: "shop".into(),
+                sql: Some("INSERT INTO t VALUES(1)".into()),
+                params: vec![],
+            }),
+            Command::Batch(BatchArgs {
+                db: "shop".into(),
+                sqls: vec!["INSERT INTO t VALUES(1)".into()],
+                params: vec![],
+            }),
+            Command::Stats,
+            Command::Db(DbArgs {
+                command: DbCommand::List,
+            }),
+            Command::Db(DbArgs {
+                command: DbCommand::Create {
+                    database: "shop".into(),
+                },
+            }),
+            Command::Db(DbArgs {
+                command: DbCommand::Drop {
+                    database: "shop".into(),
+                    yes: true,
+                },
+            }),
+            Command::Backup(BackupArgs {
+                command: BackupCommand::Create { db: "shop".into() },
+            }),
+            Command::Backup(BackupArgs {
+                command: BackupCommand::List { db: None },
+            }),
+            Command::Backup(BackupArgs {
+                command: BackupCommand::Delete {
+                    db: "shop".into(),
+                    id: "b1".into(),
+                },
+            }),
+            Command::Backup(BackupArgs {
+                command: BackupCommand::Restore {
+                    db: "shop".into(),
+                    id: "b1".into(),
+                    yes: true,
+                },
+            }),
+            Command::Users(UsersArgs {
+                command: UsersCommand::List,
+            }),
+            add_user("Admin"),
+            Command::Users(UsersArgs {
+                command: UsersCommand::Remove {
+                    username: "bob".into(),
+                },
+            }),
+        ];
+        for command in commands {
+            let (result, out, _) = run(command, true, vec![Response::ok(0)]).await;
+            result.unwrap();
+            // `--json` is the raw response, never a table or a summary line.
+            let parsed: Value = serde_json::from_str(&out)
+                .unwrap_or_else(|e| panic!("not JSON ({e}): {out}"));
+            assert_eq!(parsed["ok"], json!(true), "{out}");
+        }
+    }
+
+    #[test]
+    fn params_must_be_json() {
+        assert_eq!(
+            parse_params(&["42".into(), "null".into(), "\"abc\"".into()]).unwrap(),
+            vec![json!(42), Value::Null, json!("abc")]
+        );
+        assert!(parse_params(&[]).unwrap().is_empty());
+        let err = parse_params(&["abc".into()]).unwrap_err().to_string();
+        assert!(err.contains("not valid JSON"), "{err}");
+    }
+
+    #[test]
+    fn sql_comes_from_the_flag_when_given() {
+        assert_eq!(sql_or_stdin(Some("SELECT 1".into())).unwrap(), "SELECT 1");
+        assert_eq!(
+            sqls_or_stdin(vec!["INSERT INTO t VALUES(1)".into()]).unwrap(),
+            vec!["INSERT INTO t VALUES(1)"]
+        );
+    }
+
+    #[test]
+    fn cells_render_the_way_sqlite_users_expect() {
+        assert_eq!(cell_text(&Value::Null), "NULL");
+        assert_eq!(cell_text(&json!(1.5)), "1.5");
+        assert_eq!(cell_text(&json!(true)), "true");
+        assert_eq!(cell_text(&json!([1, 2])), "[1,2]");
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn fingerprints_are_shortened_for_listings() {
+        assert_eq!(
+            short_fingerprint("sha256:00112233445566778899aabbccddeeff"),
+            "sha256:0011223344556677…"
+        );
+        // A short fingerprint is shown whole rather than panicking.
+        assert_eq!(short_fingerprint("sha256:ab"), "sha256:ab…");
+    }
+
+    #[test]
+    fn tls_config_insists_on_a_certificate_unless_insecure() {
+        let err = tls_config(None, false).unwrap_err().to_string();
+        assert!(err.contains("no pinned certificate"), "{err}");
+        assert!(tls_config(None, true).is_ok());
+        // Raw bytes are taken as a DER pin; an empty pin is rejected.
+        assert!(tls_config(Some(""), false).is_err());
+    }
+
+    #[test]
+    fn pem_files_are_read_and_validated() {
+        let dir = std::env::temp_dir().join(format!("tinydb-cli-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.pem");
+        std::fs::write(
+            &good,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(read_pem_file(&good.to_string_lossy()).unwrap().contains("BEGIN"));
+
+        let bad = dir.join("bad.pem");
+        std::fs::write(&bad, "just a key\n").unwrap();
+        let err = read_pem_file(&bad.to_string_lossy()).unwrap_err().to_string();
+        assert!(err.contains("does not contain a PEM certificate"), "{err}");
+
+        let missing = dir.join("nope.pem");
+        let err = read_pem_file(&missing.to_string_lossy())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("read"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_port_splitting_has_no_surprises() {
+        assert_eq!(
+            split_host_port("db.lan:5000"),
+            (Some("db.lan".to_string()), Some(5000))
+        );
+        // An empty host or an out-of-range port is not a port.
+        assert_eq!(split_host_port(":5000"), (Some(":5000".to_string()), None));
+        assert_eq!(
+            split_host_port("db.lan:70000"),
+            (Some("db.lan:70000".to_string()), None)
+        );
+        assert_eq!(
+            split_host_port("::1"),
+            (Some("::1".to_string()), None),
+            "a bare address is not host:port"
+        );
+        assert_eq!(split_host_port(""), (Some(String::new()), None));
+    }
+
+    #[test]
+    fn global_flags_parse_everywhere() {
+        let cli = Cli::parse_from([
+            "tinydb-cli", "--insecure", "--no-save", "--json", "--user", "alice", "read", "--db",
+            "shop",
+        ]);
+        assert!(cli.insecure && cli.no_save && cli.json);
+        assert_eq!(cli.user.as_deref(), Some("alice"));
+        assert!(matches!(cli.command, Command::Read(_)));
+
+        // `global = true` means the flags are accepted after the subcommand too.
+        let cli = Cli::parse_from(["tinydb-cli", "stats", "--json"]);
+        assert!(cli.json);
+        assert!(matches!(cli.command, Command::Stats));
+
+        assert!(Cli::try_parse_from(["tinydb-cli"]).is_err(), "a command is required");
+        assert!(
+            Cli::try_parse_from(["tinydb-cli", "read"]).is_err(),
+            "--db is mandatory"
+        );
+    }
+
+    #[test]
+    fn query_and_user_subcommands_parse() {
+        let cli = Cli::parse_from([
+            "tinydb-cli",
+            "write",
+            "--db",
+            "shop",
+            "--sql",
+            "INSERT INTO t VALUES(?1)",
+            "--param",
+            "42",
+            "--param",
+            "\"x\"",
+        ]);
+        let Command::Write(q) = cli.command else {
+            panic!("expected the write command");
+        };
+        assert_eq!(q.db, "shop");
+        assert_eq!(q.params.len(), 2);
+
+        let cli = Cli::parse_from(["tinydb-cli", "users", "add", "bob"]);
+        let Command::Users(u) = cli.command else {
+            panic!("expected the users command");
+        };
+        let UsersCommand::Add(a) = u.command else {
+            panic!("expected `users add`");
+        };
+        // Standard is the safe default: an admin must say so.
+        assert_eq!(a.role, "Standard");
+        assert_eq!(a.username, "bob");
+        assert!(a.new_password.is_none());
+
+        let cli = Cli::parse_from([
+            "tinydb-cli",
+            "server",
+            "add",
+            "prod",
+            "--host",
+            "db.lan:5000",
+            "--user",
+            "alice",
+            "--insecure",
+        ]);
+        let Command::Server(s) = cli.command else {
+            panic!("expected the server command");
+        };
+        let ServerCommand::Add(a) = s.command else {
+            panic!("expected `server add`");
+        };
+        assert_eq!(a.name, "prod");
+        assert_eq!(a.host.as_deref(), Some("db.lan:5000"));
+        assert!(a.insecure);
+
+        let cli = Cli::parse_from(["tinydb-cli", "db", "drop", "shop"]);
+        let Command::Db(d) = cli.command else {
+            panic!("expected the db command");
+        };
+        assert!(
+            matches!(d.command, DbCommand::Drop { ref database, yes: false } if database == "shop"),
+            "dropping needs an explicit confirmation"
+        );
     }
 }
