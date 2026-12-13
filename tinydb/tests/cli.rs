@@ -51,8 +51,47 @@ struct Running {
     log: String,
 }
 
+/// Windows has no POSIX signals: the stop signals are delivered as console
+/// events instead, which requires the server to own a process group of its
+/// own (so the event does not hit the test harness too).
+#[cfg(windows)]
+fn in_own_process_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(windows))]
+fn in_own_process_group(_cmd: &mut Command) {}
+
+/// Send `sig` (e.g. `-TERM`) to the server; `false` if the OS refused.
+///
+/// On unix this is `kill`. On Windows the equivalent of SIGINT/SIGTERM is a
+/// console control event: `GenerateConsoleCtrlEvent` is aimed at the server's
+/// process group, and only `CTRL_BREAK_EVENT` can be aimed at a group at all
+/// (`CTRL_C_EVENT` is silently dropped for a group other than the caller's).
+#[cfg(unix)]
+fn send_stop(child: &Child, sig: &str) -> bool {
+    Command::new("kill")
+        .args([sig, &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(windows)]
+fn send_stop(child: &Child, _sig: &str) -> bool {
+    const CTRL_BREAK_EVENT: u32 = 1;
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+    // SAFETY: no pointers cross the boundary; both arguments are plain u32s.
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) != 0 }
+}
+
 impl Running {
     fn start(cmd: &mut Command, args: &[&str]) -> Self {
+        in_own_process_group(cmd);
         let mut child = cmd
             .args(args)
             .stdout(Stdio::piped())
@@ -97,9 +136,11 @@ impl Running {
 
     /// Send `sig` (e.g. `-TERM`) and wait for the process to exit cleanly.
     fn finish(mut self, sig: &str) -> String {
-        let pid = self.child.id().to_string();
-        let killed = Command::new("kill").args([sig, &pid]).status().unwrap();
-        assert!(killed.success(), "kill {sig} {pid} failed");
+        let pid = self.child.id();
+        assert!(
+            send_stop(&self.child, sig),
+            "delivering {sig} to {pid} failed"
+        );
         let mut reader = self.out.take().unwrap();
         let drain = std::thread::spawn(move || {
             let mut rest = String::new();

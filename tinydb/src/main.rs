@@ -248,7 +248,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Install the stop handlers before the port opens: a SIGTERM sent the
     // moment "ready" appears must drain, not kill the process.
-    #[cfg(unix)]
     let signals = stop_signals();
 
     let listener = tokio::net::TcpListener::bind((ip, port)).await?;
@@ -333,12 +332,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        #[cfg(unix)]
-        let (sigint, sigterm) = signals;
-        #[cfg(unix)]
-        wait_for_signal(sigint, sigterm).await;
-        #[cfg(not(unix))]
-        wait_for_signal().await;
+        wait_for_signal(signals).await;
         eprintln!("\n  shutting down — draining connections...");
         let _ = shutdown_tx.send(true);
     });
@@ -352,11 +346,24 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The pair of stop signals: SIGINT/SIGTERM on unix, CTRL_C/CTRL_BREAK on
+/// Windows.
+#[cfg(unix)]
+type Signals = (tokio::signal::unix::Signal, tokio::signal::unix::Signal);
+
+/// Windows has no POSIX signals; CTRL_BREAK matters because `GenerateConsoleCtrlEvent`
+/// can only target a process group with it.
+#[cfg(windows)]
+type Signals = (
+    tokio::signal::windows::CtrlC,
+    tokio::signal::windows::CtrlBreak,
+);
+
 /// Register the stop-signal handlers. Unregistered signals are fatal, and
 /// `tokio` only registers them when the stream is created (not on first poll),
 /// so this runs before the listener opens.
 #[cfg(unix)]
-fn stop_signals() -> (tokio::signal::unix::Signal, tokio::signal::unix::Signal) {
+fn stop_signals() -> Signals {
     use tokio::signal::unix::{SignalKind, signal};
     (
         signal(SignalKind::interrupt()).expect("install SIGINT handler"),
@@ -364,20 +371,30 @@ fn stop_signals() -> (tokio::signal::unix::Signal, tokio::signal::unix::Signal) 
     )
 }
 
+/// On Windows both console events mean "stop": Ctrl-C typed in a console,
+/// Ctrl-Break from `taskkill` or a service control request.
+#[cfg(windows)]
+fn stop_signals() -> Signals {
+    (
+        tokio::signal::windows::ctrl_c().expect("install CTRL_C handler"),
+        tokio::signal::windows::ctrl_break().expect("install CTRL_BREAK handler"),
+    )
+}
+
 /// Resolve on SIGINT or SIGTERM (the latter is what systemd sends).
 #[cfg(unix)]
-async fn wait_for_signal(
-    mut sigint: tokio::signal::unix::Signal,
-    mut sigterm: tokio::signal::unix::Signal,
-) {
+async fn wait_for_signal((mut sigint, mut sigterm): Signals) {
     tokio::select! {
         _ = sigint.recv() => {}
         _ = sigterm.recv() => {}
     }
 }
 
-/// Non-unix stop path: Ctrl-C only.
-#[cfg(not(unix))]
-async fn wait_for_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Resolve on CTRL_C or CTRL_BREAK.
+#[cfg(windows)]
+async fn wait_for_signal((mut ctrl_c, mut ctrl_break): Signals) {
+    tokio::select! {
+        _ = ctrl_c.recv() => {}
+        _ = ctrl_break.recv() => {}
+    }
 }
