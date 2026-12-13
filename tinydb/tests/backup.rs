@@ -60,9 +60,18 @@ fn snapshot_holds_committed_rows() {
     assert_eq!(info.db, "shop");
     assert!(info.bytes > 0, "snapshot must not be empty");
     let snap = s.snapshot_path("shop", &info.id).unwrap();
-    assert_eq!(row_count(&snap), 3);
-    // The snapshot is a standalone file: no WAL sidecars needed to read it.
-    assert!(!PathBuf::from(format!("{}-wal", snap.display())).exists());
+    // The copy is one complete file: nothing is written beside it.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !PathBuf::from(format!("{}{suffix}", snap.display())).exists(),
+            "snapshot must be standalone"
+        );
+    }
+    // Standalone means readable with no sidecar anywhere: a copy of it read
+    // from a place where no sidecar can exist still holds the committed rows.
+    let isolated = root.join("isolated.db");
+    std::fs::copy(&snap, &isolated).unwrap();
+    assert_eq!(row_count(&isolated), 3);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -286,14 +295,17 @@ fn listing_skips_junk_and_tolerates_a_missing_backups_dir() {
     // Things that cannot be snapshots are skipped, never listed.
     std::fs::write(dir.join("notes.txt"), b"x").unwrap();
     std::fs::write(dir.join("bad!id.db"), b"x").unwrap();
+    // A stray file directly under backups/.
+    std::fs::write(s.paths.backups_dir.join("stray"), b"x").unwrap();
     #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("gone"), dir.join("link.db")).unwrap();
+    // Names the server cannot represent as `&str`. macOS (APFS/HFS+) refuses
+    // to create non-UTF-8 filenames at all (EILSEQ), so they exist on Linux.
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStringExt;
         let odd = std::ffi::OsString::from_vec(b"odd\xff.db".to_vec());
         std::fs::write(dir.join(odd), b"x").unwrap();
-        std::os::unix::fs::symlink(root.join("gone"), dir.join("link.db")).unwrap();
-        // A stray file and an unreachable directory directly under backups/.
-        std::fs::write(s.paths.backups_dir.join("stray"), b"x").unwrap();
         let odd_dir = std::ffi::OsString::from_vec(b"odd\xfe".to_vec());
         std::fs::create_dir_all(s.paths.backups_dir.join(odd_dir)).unwrap();
     }
