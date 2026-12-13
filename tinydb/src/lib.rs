@@ -1,0 +1,19 @@
+//! The tinydb server: SQLite databases behind a TLS line protocol.
+//!
+//! The crate is a library so the integration tests under `tests/` can drive
+//! the same code the `tinydb` binary runs; `main.rs` is only the startup
+//! shell (flags, banner, signals).
+
+#[cfg(feature = "backup")]
+pub mod backup;
+pub mod boot;
+pub mod config;
+pub mod db;
+pub mod dbadmin;
+pub mod file_config;
+pub mod lock;
+pub mod paths;
+pub mod server;
+pub mod stats;
+pub mod tls;
+pub mod users;
