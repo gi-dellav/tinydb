@@ -22,8 +22,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # `--all-features` pulls in keyring -> dbus -> libdbus-sys.
-      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libdbus-1-dev
+      # SQLite is vendored (`bundled`); `--all-features` pulls in keyring ->
+      # dbus -> libdbus-sys.
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -37,30 +38,18 @@ jobs:
           - os: ubuntu-latest
             flags: --all-features
           - os: macos-latest
-            flags: ""
+            flags: --all-features
+          - os: windows-latest
+            flags: --all-features
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # rusqlite links the system SQLite (no `bundled` feature);
-      # keyring's secret-service backend needs libdbus-1.
+      # SQLite is vendored (`bundled`); keyring's secret-service backend needs
+      # libdbus-1.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libdbus-1-dev
-      - run: cargo test --workspace ${{ matrix.flags }}
-
-  build:
-    name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # The root lock is not `flock`-specific any more: it must compile here too.
-      - run: cargo build --workspace --all-features --locked
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
+      - run: cargo test --workspace ${{ matrix.flags }} --locked
 
   fuzz:
     name: fuzz (smoke)
@@ -74,7 +63,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: cargo install cargo-fuzz --locked
       # One source of truth for the run: the same script used locally.
       - run: scripts/run_fuzz.sh all 60
