@@ -165,7 +165,17 @@ impl BackupStore {
         let dir = self.paths.backup_dir(db)?;
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Never snapshotted is not an error. Windows also reports
+            // NotFound for a path below a non-directory, so the backups dir
+            // itself must still be readable for this to be benign.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let backups = &self.paths.backups_dir;
+                match std::fs::metadata(backups) {
+                    Err(m) if m.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Ok(m) if m.is_dir() => return Ok(()),
+                    _ => return Err(e).with_context(|| format!("read {}", dir.display())),
+                }
+            }
             Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
         };
         for entry in entries {

@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use tinydb::paths::restrict;
 #[cfg(feature = "backup")]
 use tinydb::paths::validate_backup_id;
-use tinydb::paths::{TinyPaths, restrict, validate_db_name};
+use tinydb::paths::{TinyPaths, validate_db_name};
 
 #[test]
 fn valid_names() {
