@@ -41,6 +41,14 @@ pub struct DbConfig {
     /// Abort a write statement after this many ms (0 = no limit). Short so a
     /// runaway write can't stall every client behind the single writer.
     pub write_timeout_ms: u64,
+    /// Give up on a TLS handshake that has not finished within this many ms
+    /// (0 = no limit). Without it a peer that connects and says nothing holds a
+    /// `max_conns` permit forever.
+    pub handshake_timeout_ms: u64,
+    /// Require the first `login` within this many ms of connecting (0 = no
+    /// limit). Authenticated sessions are never timed out: a logged-in client
+    /// may idle as long as it likes.
+    pub auth_timeout_ms: u64,
     /// Cap on bytes buffered for one read result (0 = no limit).
     pub max_result_bytes: usize,
 }
@@ -79,6 +87,8 @@ impl Default for DbConfig {
             max_line_bytes: 1024 * 1024,
             read_timeout_ms: 30_000,
             write_timeout_ms: 7_500,
+            handshake_timeout_ms: 10_000,
+            auth_timeout_ms: 30_000,
             max_result_bytes: MAX_RESULT_BYTES,
         }
     }

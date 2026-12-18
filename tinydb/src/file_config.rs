@@ -125,6 +125,12 @@ pub struct LimitsSection {
     /// Abort a write statement after this many ms (0 = no limit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_timeout_ms: Option<u64>,
+    /// Give up on a TLS handshake after this many ms (0 = no limit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handshake_timeout_ms: Option<u64>,
+    /// Require the first login within this many ms of connecting (0 = no limit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_timeout_ms: Option<u64>,
     /// Cap on bytes buffered for one read result (0 = no limit, max 16 MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_result_bytes: Option<usize>,
@@ -178,6 +184,12 @@ impl FileConfig {
         }
         if let Some(v) = self.limits.write_timeout_ms {
             cfg.write_timeout_ms = v;
+        }
+        if let Some(v) = self.limits.handshake_timeout_ms {
+            cfg.handshake_timeout_ms = v;
+        }
+        if let Some(v) = self.limits.auth_timeout_ms {
+            cfg.auth_timeout_ms = v;
         }
         if let Some(v) = self.limits.max_result_bytes {
             cfg.max_result_bytes = v;
@@ -261,6 +273,8 @@ impl FileConfig {
                 max_line_bytes: Some(cfg.max_line_bytes),
                 read_timeout_ms: Some(cfg.read_timeout_ms),
                 write_timeout_ms: Some(cfg.write_timeout_ms),
+                handshake_timeout_ms: Some(cfg.handshake_timeout_ms),
+                auth_timeout_ms: Some(cfg.auth_timeout_ms),
                 max_result_bytes: Some(cfg.max_result_bytes),
             },
             backup: BackupSection {

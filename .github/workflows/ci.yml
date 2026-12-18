@@ -51,6 +51,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
       - run: cargo test --workspace ${{ matrix.flags }} --locked
 
+  no-default-features:
+    name: test (tinydb without the backup feature)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The README documents `--no-default-features` as a supported build and
+      # nothing else compiles it, so a `cfg` mistake would ship. Scoped to
+      # `-p tinydb`: workspace-wide it would also drop `tinydb-client-lib/store`,
+      # which the CLI and the MCP server need.
+      - run: cargo test -p tinydb --no-default-features --locked
+
   docker:
     name: docker image
     runs-on: ubuntu-latest

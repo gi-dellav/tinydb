@@ -370,8 +370,15 @@ impl Config {
             .or_else(|| saved.as_ref().map(|p| p.port))
             .unwrap_or(DEFAULT_PORT);
 
-        let tls =
-            Arc::new(resolve_tls(&args, saved.as_ref().and_then(|p| p.cert_pem.clone())).await?);
+        let tls = Arc::new(
+            resolve_tls(
+                &args,
+                &host,
+                port,
+                saved.as_ref().and_then(|p| p.cert_pem.clone()),
+            )
+            .await?,
+        );
 
         let credentials = if args.http.is_some() {
             if args.user.is_some() || args.password.is_some() || args.password_file.is_some() {
@@ -448,8 +455,12 @@ impl Config {
 }
 
 /// The same certificate precedence `tinydb-cli` uses, minus the store write.
+/// `host`/`port` are the already-resolved target, so `--fetch-cert` talks to
+/// the same server a saved `--server` profile points at.
 async fn resolve_tls(
     args: &Args,
+    host: &str,
+    port: u16,
     saved_pem: Option<String>,
 ) -> anyhow::Result<rustls::ClientConfig> {
     if args.insecure {
@@ -461,7 +472,7 @@ async fn resolve_tls(
     } else if let Some(pem) = saved_pem {
         pem
     } else if args.fetch_cert || args.fingerprint.is_some() {
-        let der = pinned::fetch_cert(&args.host_string(), args.port_or_default())
+        let der = pinned::fetch_cert(host, port)
             .await
             .context("fetch certificate")?;
         let fingerprint = pinned::fingerprint(&der);
@@ -479,21 +490,6 @@ async fn resolve_tls(
         )
     };
     Ok(PinnedCert::from_bytes(pem.as_bytes())?.client_config())
-}
-
-impl Args {
-    fn host_string(&self) -> String {
-        self.host
-            .as_deref()
-            .map(|h| split_host_port(h).0.unwrap_or_else(|| h.to_string()))
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    }
-
-    fn port_or_default(&self) -> u16 {
-        self.port
-            .or_else(|| self.host.as_deref().and_then(|h| split_host_port(h).1))
-            .unwrap_or(DEFAULT_PORT)
-    }
 }
 
 /// `db.lan:4777` -> (Some("db.lan"), Some(4777)); a tail that is not a port
@@ -529,6 +525,24 @@ fn read_pem_file(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 fn read_password_file(path: &std::path::Path) -> anyhow::Result<String> {
+    // The file holds a credential: the same rule as the token file, refused
+    // rather than silently accepted.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("stat {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "{} is readable by other users (mode {mode:o}): run `chmod 600 {}`",
+                path.display(),
+                path.display()
+            );
+        }
+    }
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let password = text
         .lines()
@@ -770,29 +784,46 @@ mod tests {
         assert_eq!(cfg.target.port, DEFAULT_PORT);
     }
 
-    #[test]
-    fn arg_helpers_split_the_host_the_same_way() {
-        let mut a = Args::parse_from(["tinydb-mcp"]);
-        a.user = Some("alice".into());
-        a.password = Some("pw".into());
-        assert_eq!(a.host_string(), "127.0.0.1");
-        assert_eq!(a.port_or_default(), DEFAULT_PORT);
+    /// The same address the connection uses, so `--fetch-cert` cannot fetch
+    /// from a different server than the one the process will talk to.
+    #[tokio::test]
+    async fn the_resolved_target_comes_from_the_flags() {
+        let resolve = |extra: &[&str]| {
+            let mut argv: Vec<String> = [
+                "tinydb-mcp",
+                "--insecure",
+                "--user",
+                "alice",
+                "--password",
+                "a-long-password",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            async move { Config::resolve(Args::parse_from(argv)).await.unwrap().0 }
+        };
 
-        let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:5000"]);
-        assert_eq!(a.host_string(), "db.lan");
-        assert_eq!(a.port_or_default(), 5000);
-
-        let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:5000", "--port", "6000"]);
-        assert_eq!(a.host_string(), "db.lan");
+        let cfg = resolve(&[]).await;
         assert_eq!(
-            a.port_or_default(),
-            6000,
-            "--port wins over the host:port tail"
+            (cfg.target.host.as_str(), cfg.target.port),
+            ("127.0.0.1", DEFAULT_PORT)
         );
 
-        let a = Args::parse_from(["tinydb-mcp", "--host", "db.lan:x"]);
-        assert_eq!(a.host_string(), "db.lan:x");
-        assert_eq!(a.port_or_default(), DEFAULT_PORT);
+        let cfg = resolve(&["--host", "db.lan:5000"]).await;
+        assert_eq!(
+            (cfg.target.host.as_str(), cfg.target.port),
+            ("db.lan", 5000)
+        );
+
+        let cfg = resolve(&["--host", "db.lan:5000", "--port", "6000"]).await;
+        assert_eq!(cfg.target.port, 6000, "--port wins over the host:port tail");
+
+        let cfg = resolve(&["--host", "db.lan:x"]).await;
+        assert_eq!(
+            (cfg.target.host.as_str(), cfg.target.port),
+            ("db.lan:x", DEFAULT_PORT)
+        );
     }
 
     #[test]
@@ -821,10 +852,24 @@ mod tests {
         let dir = temp_dir("crlf-pw");
         let path = dir.join("pw");
         std::fs::write(&path, "s3cret\r\nignored\n").unwrap();
+        // Owner-only: anything other users can read is refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = read_password_file(&path).unwrap_err().to_string();
+            assert!(err.contains("readable by other users"), "{err}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(read_password_file(&path).unwrap(), "s3cret");
 
         let path = dir.join("empty");
         std::fs::write(&path, "\n\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let err = read_password_file(&path).unwrap_err().to_string();
         assert!(err.contains("is empty"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -890,6 +935,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pw");
         std::fs::write(&path, "s3cret\nignored\n").unwrap();
+        // The file holds a password: anything other users can read is refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut world_readable =
+                Args::parse_from(["tinydb-mcp", "--insecure", "--user", "alice"]);
+            world_readable.password = None;
+            world_readable.password_file = Some(path.clone());
+            let err = format!("{:#}", Config::resolve(world_readable).await.unwrap_err());
+            assert!(err.contains("readable by other users"), "{err}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         let mut a = Args::parse_from(["tinydb-mcp", "--insecure", "--user", "alice"]);
         a.password = None;

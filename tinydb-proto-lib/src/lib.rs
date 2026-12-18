@@ -26,6 +26,10 @@ pub const OP_DB_BACKUPS: &str = "db_backups";
 pub const OP_DB_BACKUP_DELETE: &str = "db_backup_delete";
 pub const OP_DB_RESTORE: &str = "db_restore";
 
+/// Shortest password any path accepts, so the server, the CLI and the bootstrap
+/// flags enforce one rule instead of each keeping its own copy.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
 /// One server-side snapshot. `id` is opaque to clients; `created_ms` is unix
 /// milliseconds so every client can render ages without a date library.
 #[derive(Debug, Clone, Serialize, Deserialize)]

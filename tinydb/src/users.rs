@@ -77,7 +77,21 @@ pub fn open_users_db(
     Ok(conn)
 }
 
+/// Reject a password shorter than the protocol minimum. Every path that stores
+/// a password calls this (`passwd`, `users add`, `--bootstrap-admin`,
+/// `--reset-password`), so no single one of them is left without the rule.
+pub fn check_password(password: &str) -> anyhow::Result<()> {
+    if password.chars().count() < tinydb_proto_lib::MIN_PASSWORD_LEN {
+        anyhow::bail!(
+            "password must be at least {} characters",
+            tinydb_proto_lib::MIN_PASSWORD_LEN
+        );
+    }
+    Ok(())
+}
+
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
+    check_password(password)?;
     let argon2 = Argon2::default();
     let hash = argon2
         .hash_password(password.as_bytes())

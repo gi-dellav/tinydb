@@ -37,6 +37,8 @@ max_line_bytes = 1048576       # max bytes per request line, >= 1024
 read_timeout_ms = 30000        # 0 = no limit
 write_timeout_ms = 7500        # 0 = no limit
 max_result_bytes = 16777216    # 0 = no limit, max 16 MiB
+handshake_timeout_ms = 10000   # drop a peer that never finishes TLS, 0 = no limit
+auth_timeout_ms = 30000        # require the first login this soon, 0 = no limit
 ```
 
 `--host` and `--port` override the file. Only a literal IP is accepted, so the
@@ -49,6 +51,22 @@ root is readable by another account.
 Failed logins are throttled per username, checked before the argon2 verify: the
 first three failures are free, then the wait doubles from 1 s up to 15 min. A
 successful login clears it; the table holds at most 4096 names.
+
+A connection must complete the TLS handshake within `handshake_timeout_ms` and
+log in within `auth_timeout_ms`, or it is closed and its `max_conns` permit
+goes back. Without those two limits a socket that connects and says nothing
+would hold a permit forever, and `max_conns` such sockets would take the server
+down. Once logged in a connection is never timed out: an idle client is fine.
+
+Passwords are at least 8 characters, everywhere: `passwd` over the protocol,
+`users add`, `--bootstrap-admin` and `--reset-password`. There is one rule, not
+one per entry point.
+
+Creating a database is Admin-only (`db_create`). A Standard account cannot get
+one for free by writing to a name that does not exist: its writes are refused
+with "database 'x' does not exist", the same as its reads, which never created
+files. Writing to a name no one has touched for about a minute also releases
+the per-database writer thread; the next write opens a fresh one.
 
 One server per root: an exclusive lock on `<root>/.lock` is held for the life
 of the process (released by the kernel on exit, so a crash leaves no stale
@@ -88,8 +106,9 @@ data root, so no external scheduler can double-run it.
 ### Off-site copies
 
 A snapshot on the same disk is not a backup, so `upload_cmd` ships the directory
-elsewhere after every round that took one. `{dir}` expands to `<root>/backups`
-and the command runs as the server account:
+elsewhere after every round that took one. `{dir}` expands to `<root>/backups`,
+quoted when the path needs it (a space or a shell metacharacter), and the
+command runs as the server account:
 
 ```toml
 [backup]

@@ -31,6 +31,15 @@ fn rejects_multi_statement() {
 #[test]
 fn quoted_semicolons_allowed() {
     assert!(single_statement("SELECT 'a;b'").is_ok());
+    // A doubled quote is a literal quote, not the end of the string.
+    assert!(single_statement("SELECT 'it''s;ok'").is_ok());
+    assert!(single_statement("SELECT 'a;b' || 'c;d'").is_ok());
+    assert!(single_statement("SELECT 1 AS \"a;b\"").is_ok());
+    // `[...]` and backticks quote an identifier too.
+    assert!(single_statement("SELECT 1 AS [a;b]").is_ok());
+    assert!(single_statement("SELECT 1 AS `a;b`").is_ok());
+    // ...and a real separator outside them is still refused.
+    assert!(single_statement("SELECT 'it''s'; DROP TABLE t").is_err());
 }
 
 #[test]
@@ -677,7 +686,7 @@ async fn hash_password_function_is_registered_for_the_users_db() {
     let w = writes
         .submit(
             "#users",
-            "INSERT INTO u(name) VALUES(hash_password('secret'))".into(),
+            "INSERT INTO u(name) VALUES(hash_password('a-long-secret'))".into(),
             vec![],
         )
         .await
@@ -687,7 +696,7 @@ async fn hash_password_function_is_registered_for_the_users_db() {
         .read("#users", "SELECT name FROM u", &no_params)
         .unwrap();
     let hash = r.rows[0][0].as_str().unwrap().to_string();
-    assert!(users::verify_password("secret", &hash));
+    assert!(users::verify_password("a-long-secret", &hash));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -835,7 +844,7 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
     reg.inner
         .lock()
         .unwrap()
-        .insert("gone".into(), Slot::Active(tx));
+        .insert("gone".into(), Slot::Active { tx, generation: 0 });
     let err = reg
         .submit("gone", "SELECT 1".into(), vec![])
         .await
@@ -848,7 +857,7 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
     reg.inner
         .lock()
         .unwrap()
-        .insert("dropper".into(), Slot::Active(tx));
+        .insert("dropper".into(), Slot::Active { tx, generation: 0 });
     let err = reg
         .submit("dropper", "SELECT 1".into(), vec![])
         .await
@@ -863,7 +872,7 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
     reg.inner
         .lock()
         .unwrap()
-        .insert("dropper2".into(), Slot::Active(tx));
+        .insert("dropper2".into(), Slot::Active { tx, generation: 0 });
     let err = reg
         .submit_batch("dropper2", vec![WriteStmt::new("SELECT 1".into(), vec![])])
         .await
@@ -879,12 +888,41 @@ async fn a_closed_or_dropped_writer_is_reported_not_hung() {
     reg.inner
         .lock()
         .unwrap()
-        .insert("gone2".into(), Slot::Active(tx));
+        .insert("gone2".into(), Slot::Active { tx, generation: 0 });
     let err = reg
         .submit_batch("gone2", vec![WriteStmt::new("SELECT 1".into(), vec![])])
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("write queue closed"), "{err:#}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A dead writer is retired on the first failed send, so the database is not
+/// wedged for the life of the process: the next write opens a fresh writer.
+#[tokio::test]
+async fn a_dead_writer_slot_is_released_for_the_next_write() {
+    let (root, _paths) = temp_paths("reap");
+    let reg = WriteRegistry::test_registry(root.clone());
+
+    // A slot whose writer thread is already gone.
+    let (tx, rx) = mpsc::channel();
+    drop(rx);
+    reg.inner
+        .lock()
+        .unwrap()
+        .insert("shop".into(), Slot::Active { tx, generation: 0 });
+    assert!(reg.submit("shop", "SELECT 1".into(), vec![]).await.is_err());
+    assert!(
+        !reg.inner.lock().unwrap().contains_key("shop"),
+        "the dead slot was dropped"
+    );
+
+    // The next write spawns a real writer and works.
+    reg.submit("shop", "CREATE TABLE t(x)".into(), vec![])
+        .await
+        .unwrap();
+    assert!(reg.inner.lock().unwrap().contains_key("shop"));
+    reg.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 

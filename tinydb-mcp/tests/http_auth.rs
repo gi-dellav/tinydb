@@ -138,9 +138,15 @@ fn a_request_without_a_token_is_a_401_with_a_challenge() {
     assert_ne!(status, 401, "a listed token must pass the transport: {raw}");
     // The middleware's identity has to reach the tool handler; if it did not,
     // the tool would answer "no credentials" instead of reporting tinydb.
+    // `server_status` names the identity it resolved, so that line is proof
+    // the request reached the tool and the tinydb call was attempted.
     assert!(
         !raw.contains("no credentials"),
         "the token became an identity: {raw}"
+    );
+    assert!(
+        raw.contains("user: alice"),
+        "the saved profile's user reached the tool: {raw}"
     );
 
     let _ = child.kill();

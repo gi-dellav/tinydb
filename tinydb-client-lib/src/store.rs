@@ -260,15 +260,21 @@ fn write_file(path: &Path, file: &FileStore) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, toml::to_string_pretty(file)?)
-        .with_context(|| format!("write {}", path.display()))?;
+    // The file holds passwords, so it is created 0600 rather than chmod'ed
+    // afterwards: that would leave a readable window on the way in.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(path, perms)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let text = toml::to_string_pretty(file)?;
+    let mut out = opts
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    std::io::Write::write_all(&mut out, text.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 

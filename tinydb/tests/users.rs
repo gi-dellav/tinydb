@@ -3,7 +3,7 @@
 use tinydb::config::DbConfig;
 use tinydb::users::{
     Access, Role, access_for, create_user_direct, hash_password, open_users_db, random_password,
-    user_count, verify_login, verify_password,
+    set_password_direct, user_count, verify_login, verify_password,
 };
 
 #[test]
@@ -23,9 +23,36 @@ fn access_matrix() {
 
 #[test]
 fn hash_and_verify_roundtrip() {
-    let h = hash_password("secret").unwrap();
-    assert!(verify_password("secret", &h));
+    let h = hash_password("a-long-secret").unwrap();
+    assert!(verify_password("a-long-secret", &h));
     assert!(!verify_password("wrong", &h));
+}
+
+/// One minimum, enforced wherever a password is stored — not just in `passwd`.
+#[test]
+fn a_password_shorter_than_the_minimum_is_refused() {
+    let dir = temp_dir("short-pw");
+    let path = dir.join("users.db");
+    let cfg = DbConfig::default();
+
+    let err = hash_password("seven77").unwrap_err().to_string();
+    assert!(err.contains("at least 8"), "{err}");
+    assert!(hash_password("eight888").is_ok(), "8 is the boundary");
+
+    let err = create_user_direct(&path, &cfg, "bob", "short", Role::Standard)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at least 8"), "{err}");
+    assert_eq!(user_count(&path, &cfg).unwrap(), 0, "no user was created");
+
+    create_user_direct(&path, &cfg, "bob", "a-long-secret", Role::Standard).unwrap();
+    let err = set_password_direct(&path, &cfg, "bob", "short")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at least 8"), "{err}");
+    // The stored password is unchanged.
+    assert!(verify_login(&path, "bob", "a-long-secret").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -62,15 +89,21 @@ fn users_db_roundtrip_and_login() {
     let cfg = DbConfig::default();
     // Opening creates the schema; an empty users table counts as 0.
     assert_eq!(user_count(&path, &cfg).unwrap(), 0);
-    create_user_direct(&path, &cfg, "root", "pw", Role::Admin).unwrap();
-    create_user_direct(&path, &cfg, "bob", "pw2", Role::Standard).unwrap();
+    create_user_direct(&path, &cfg, "root", "password", Role::Admin).unwrap();
+    create_user_direct(&path, &cfg, "bob", "password2", Role::Standard).unwrap();
     assert_eq!(user_count(&path, &cfg).unwrap(), 2);
-    assert_eq!(verify_login(&path, "root", "pw"), Some(Role::Admin));
-    assert_eq!(verify_login(&path, "bob", "pw2"), Some(Role::Standard));
+    assert_eq!(verify_login(&path, "root", "password"), Some(Role::Admin));
+    assert_eq!(
+        verify_login(&path, "bob", "password2"),
+        Some(Role::Standard)
+    );
     assert_eq!(verify_login(&path, "bob", "wrong"), None);
-    assert_eq!(verify_login(&path, "ghost", "pw"), None);
+    assert_eq!(verify_login(&path, "ghost", "password"), None);
     // A missing users.db is an unknown user, not a crash.
-    assert_eq!(verify_login(&dir.join("absent.db"), "root", "pw"), None);
+    assert_eq!(
+        verify_login(&dir.join("absent.db"), "root", "password"),
+        None
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

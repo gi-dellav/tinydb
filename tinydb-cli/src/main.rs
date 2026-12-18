@@ -830,6 +830,14 @@ where
                 let new_pw = a.new_password.unwrap_or_else(|| {
                     prompt_password(&format!("new password for {}: ", a.username))
                 });
+                // The server refuses a short password too (via `hash_password`);
+                // checking here just says so before connecting.
+                if new_pw.chars().count() < tinydb_proto_lib::MIN_PASSWORD_LEN {
+                    anyhow::bail!(
+                        "password must be at least {} characters",
+                        tinydb_proto_lib::MIN_PASSWORD_LEN
+                    );
+                }
                 // Bound params: usernames/passwords never reach SQL text.
                 let resp = client
                     .query(
@@ -910,11 +918,13 @@ fn print_read<W: Write>(resp: &Response, as_json: bool, out: &mut W) -> anyhow::
         .iter()
         .map(|r| r.iter().map(cell_text).collect())
         .collect();
-    let mut widths: Vec<usize> = cols.iter().map(|c| c.len()).collect();
+    // Widths are counted in characters because `{:<w$}` pads by characters:
+    // measuring bytes would misalign every table with non-ASCII text.
+    let mut widths: Vec<usize> = cols.iter().map(|c| c.chars().count().min(60)).collect();
     for row in &cells {
         for (i, c) in row.iter().enumerate() {
             if i < widths.len() {
-                widths[i] = widths[i].max(c.len().min(60));
+                widths[i] = widths[i].max(c.chars().count().min(60));
             }
         }
     }
@@ -1018,11 +1028,13 @@ fn cell_text(v: &Value) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+    // Trim by characters, not bytes: a byte offset can land inside a
+    // multi-byte character and panic on ordinary Unicode data.
+    if s.chars().count() <= max {
+        return s.to_string();
     }
+    let head: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}…")
 }
 
 fn sql_or_stdin(sql: Option<String>) -> anyhow::Result<String> {
@@ -1696,7 +1708,7 @@ mod tests {
             command: UsersCommand::Add(AddUserArgs {
                 username: "bob".into(),
                 role: "Admin".into(),
-                new_password: Some("s3cret".into()),
+                new_password: Some("s3cret-pw".into()),
             }),
         });
         let (result, out, seen) = run(command, false, vec![ok]).await;
@@ -1716,7 +1728,7 @@ mod tests {
         );
         assert_eq!(
             seen[0].params.clone().unwrap(),
-            vec![json!("bob"), json!("s3cret"), json!("Admin")],
+            vec![json!("bob"), json!("s3cret-pw"), json!("Admin")],
             "no value reaches the SQL text"
         );
     }
@@ -1727,7 +1739,7 @@ mod tests {
             command: UsersCommand::Add(AddUserArgs {
                 username: "bob".into(),
                 role: "Root".into(),
-                new_password: Some("pw".into()),
+                new_password: Some("a-long-password".into()),
             }),
         });
         let (result, _, seen) = run(command, false, vec![Response::ok(0)]).await;
@@ -1817,7 +1829,7 @@ mod tests {
                 command: UsersCommand::Add(AddUserArgs {
                     username: "bob".into(),
                     role: role.into(),
-                    new_password: Some("pw".into()),
+                    new_password: Some("a-long-password".into()),
                 }),
             })
         };
@@ -1915,6 +1927,41 @@ mod tests {
         assert_eq!(cell_text(&json!([1, 2])), "[1,2]");
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("abcdef", 4), "abc…");
+        // Counted in characters, so a multi-byte boundary cannot panic.
+        assert_eq!(truncate("héllo wörld", 4), "hél…");
+        assert_eq!(truncate("日本語のテキスト", 4), "日本語…");
+        assert_eq!(truncate("héllo", 10), "héllo");
+    }
+
+    /// Non-ASCII rows must not misalign the table: widths are character
+    /// counts, which is what `{:<w$}` pads by.
+    #[test]
+    fn tables_align_when_cells_hold_wide_characters() {
+        let mut resp = Response::ok(1);
+        resp.columns = Some(vec!["name".into(), "n".into()]);
+        resp.rows = Some(vec![
+            vec![json!("héllo"), json!(1)],
+            vec![json!("日本語"), json!(2)],
+        ]);
+        resp.row_count = Some(2);
+        let mut out = Vec::new();
+        print_read(&resp, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // Header, separator, two rows, and the row count.
+        assert_eq!(lines.len(), 5, "{text}");
+        // The header and both rows put the column bar at the same character
+        // offset, and the separator's `+` joins the same two columns there.
+        let bars: Vec<usize> = [lines[0], lines[2], lines[3]]
+            .iter()
+            .map(|l| l.chars().position(|c| c == '|').expect("a column bar"))
+            .collect();
+        assert!(bars.windows(2).all(|w| w[0] == w[1]), "{text}");
+        assert_eq!(
+            lines[1].chars().position(|c| c == '+'),
+            Some(bars[0]),
+            "{text}"
+        );
     }
 
     #[test]

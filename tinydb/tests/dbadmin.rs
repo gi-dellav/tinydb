@@ -482,7 +482,7 @@ mod backup {
             &paths.users_db,
             &DbConfig::default(),
             "root",
-            "pw",
+            "password",
             tinydb::users::Role::Admin,
         )
         .unwrap();

@@ -81,9 +81,31 @@ pub fn is_due(newest_ms: Option<u64>, now_ms: u64, every_ms: u64) -> bool {
     }
 }
 
-/// `template` with `{dir}` replaced by the backups directory.
+/// `template` with `{dir}` replaced by the backups directory, quoted when the
+/// shell would otherwise reinterpret it (a root with a space or a `;`).
 pub fn upload_command(template: &str, dir: &Path) -> String {
-    template.replace(DIR_PLACEHOLDER, &dir.display().to_string())
+    template.replace(DIR_PLACEHOLDER, &shell_quote(&dir.display().to_string()))
+}
+
+/// Leave a plain path alone (the common case stays readable in the log) and
+/// single-quote anything a shell could act on.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '-' | '_' | ':' | '+' | ',' | '=' | '@')
+        });
+    if plain {
+        return s.to_string();
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
 }
 
 /// One pass: snapshot everything that is due, then run the upload command.
@@ -200,6 +222,24 @@ mod tests {
         );
         // No placeholder: the command is passed through untouched.
         assert_eq!(upload_command("true", &dir), "true");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_the_shell_could_read_into_is_quoted() {
+        let plain = PathBuf::from("/srv/tinydb/backups");
+        assert_eq!(
+            shell_quote(&plain.display().to_string()),
+            "/srv/tinydb/backups"
+        );
+        // A space, or anything else `sh -c` would act on, gets quoted.
+        assert_eq!(
+            upload_command("rclone sync {dir} b2:acme", Path::new("/srv/my tinydb")),
+            "rclone sync '/srv/my tinydb' b2:acme"
+        );
+        assert_eq!(shell_quote("/srv/x;rm -rf /"), "'/srv/x;rm -rf /'");
+        assert_eq!(shell_quote("/srv/it's"), r"'/srv/it'\''s'");
+        assert_eq!(shell_quote(""), "''", "an empty path is still one argument");
     }
 
     #[cfg(unix)]

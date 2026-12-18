@@ -77,16 +77,28 @@ fn generate_self_signed(paths: &TinyPaths) -> anyhow::Result<()> {
 
     std::fs::create_dir_all(&paths.certs_dir)?;
     std::fs::write(&paths.cert_file, cert_pem)?;
-    std::fs::write(&paths.key_file, key_pem)?;
+    write_private(&paths.key_file, key_pem.as_bytes())?;
+    Ok(())
+}
 
-    // Restrict key permissions on unix.
+/// Write a secret file with owner-only permissions from the first byte: a
+/// `chmod` after the write leaves exactly that readable window open.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&paths.key_file)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&paths.key_file, perms)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    std::io::Write::write_all(&mut file, bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    // `mode` only applies on creation; an existing file keeps its old mode.
+    #[cfg(unix)]
+    crate::paths::restrict(path, 0o600)?;
     Ok(())
 }
 

@@ -348,7 +348,7 @@ fn first_boot_creates_the_admin_and_stops_on_sigterm() {
             "--port",
             "0",
             "--bootstrap-admin",
-            "root:secret",
+            "root:a-long-secret",
             "--sync-normal",
             "--temp-store",
             "file",
@@ -405,7 +405,10 @@ fn a_generated_password_is_shown_once_and_sigint_stops() {
 fn later_boots_reuse_the_users_db_and_report_the_config_file() {
     let root = temp_root("reboot");
     // First boot creates the admin.
-    let mut first = Running::start_root(&root, &["--port", "0", "--bootstrap-admin", "root:pw"]);
+    let mut first = Running::start_root(
+        &root,
+        &["--port", "0", "--bootstrap-admin", "root:password"],
+    );
     first.read_until("ready — listening on");
     first.finish("-TERM");
 
@@ -432,6 +435,8 @@ fn later_boots_reuse_the_users_db_and_report_the_config_file() {
     third.read_until("ready — listening on");
     third.read_until("tls sha256");
     assert!(third.log().contains("config.toml"), "{}", third.log());
+    // The backup banner line only exists in a build with the feature.
+    #[cfg(feature = "backup")]
     assert!(
         third.log().contains("off ([backup] enabled = false)"),
         "{}",
@@ -505,7 +510,10 @@ async fn a_database_that_cannot_be_initialised_is_reported_and_removed() {
 
     let root = temp_root("umask");
     // First boot (normal umask) creates users.db and the certificate.
-    let mut first = Running::start_root(&root, &["--port", "0", "--bootstrap-admin", "root:pw"]);
+    let mut first = Running::start_root(
+        &root,
+        &["--port", "0", "--bootstrap-admin", "root:password"],
+    );
     first.read_until("ready — listening on");
     first.finish("-TERM");
 
@@ -548,7 +556,7 @@ async fn a_database_that_cannot_be_initialised_is_reported_and_removed() {
     let mut login = Request::new("login");
     login.id = 1;
     login.username = Some("root".to_string());
-    login.password = Some("pw".to_string());
+    login.password = Some("password".to_string());
     writer
         .write_all(encode_request(&login).unwrap().as_bytes())
         .await

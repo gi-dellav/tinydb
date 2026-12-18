@@ -154,16 +154,38 @@ pub fn is_clean_disconnect(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Drive the TLS handshake, giving up after `timeout_ms` (0 = no limit).
+async fn accept_within(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+    timeout_ms: u64,
+) -> anyhow::Result<TlsStream<TcpStream>> {
+    if timeout_ms == 0 {
+        return Ok(acceptor.accept(stream).await?);
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        acceptor.accept(stream),
+    )
+    .await
+    {
+        Ok(t) => Ok(t?),
+        Err(_) => anyhow::bail!("TLS handshake did not finish within {timeout_ms}ms"),
+    }
+}
+
 async fn handle_connection(
     stream: TcpStream,
     acceptor: &TlsAcceptor,
     state: &ServerState,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    // The handshake must be cancellable too: a peer that opens a socket and
-    // sends nothing would otherwise hold a permit past shutdown.
+    // The handshake must be cancellable and bounded: a peer that opens a
+    // socket and sends nothing would otherwise hold a permit past shutdown, or
+    // for as long as it likes once the listener is waiting again.
+    let handshake_ms = state.config.handshake_timeout_ms;
     let tls: TlsStream<TcpStream> = tokio::select! {
-        t = acceptor.accept(stream) => t?,
+        t = accept_within(acceptor, stream, handshake_ms) => t?,
         _ = shutdown.changed() => return Ok(()),
     };
     let (reader, mut writer) = tokio::io::split(tls);
@@ -171,11 +193,33 @@ async fn handle_connection(
     let mut buf = Vec::new();
     let max_line = state.config.max_line_bytes;
     let mut session = Session::default();
+    // Absolute deadline for the first login: a socket that never authenticates
+    // must not keep its permit forever either. Authenticated sessions are not
+    // timed out, so a logged-in client may idle.
+    let auth_ms = state.config.auth_timeout_ms;
+    let auth_deadline = (auth_ms > 0)
+        .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(auth_ms));
 
     loop {
-        let line = tokio::select! {
-            r = read_line_capped(&mut reader, &mut buf, max_line) => r?,
-            _ = shutdown.changed() => return Ok(()),
+        let line = match auth_deadline {
+            Some(deadline) if session.role.is_none() => {
+                tokio::select! {
+                    r = tokio::time::timeout_at(
+                        deadline,
+                        read_line_capped(&mut reader, &mut buf, max_line),
+                    ) => match r {
+                        Ok(r) => r?,
+                        Err(_) => anyhow::bail!("no login within {auth_ms}ms"),
+                    },
+                    _ = shutdown.changed() => return Ok(()),
+                }
+            }
+            _ => {
+                tokio::select! {
+                    r = read_line_capped(&mut reader, &mut buf, max_line) => r?,
+                    _ = shutdown.changed() => return Ok(()),
+                }
+            }
         };
         let Some(line) = line else { return Ok(()) };
         if line.trim().is_empty() {
@@ -215,11 +259,22 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
         ),
         other => Response::err(
             req.id,
-            format!(
-                "unknown op '{other}' (want login|passwd|read|write|write_batch|stats|\
-                  db_list|db_create|db_drop|db_backup|db_backups|db_backup_delete|db_restore)"
-            ),
+            format!("unknown op '{other}' (want {})", known_ops()),
         ),
+    }
+}
+
+/// Ops this build serves, for the "unknown op" message: a build without the
+/// `backup` feature must not advertise ops it cannot run.
+fn known_ops() -> &'static str {
+    #[cfg(feature = "backup")]
+    {
+        "login|passwd|read|write|write_batch|stats|db_list|db_create|db_drop|\
+         db_backup|db_backups|db_backup_delete|db_restore"
+    }
+    #[cfg(not(feature = "backup"))]
+    {
+        "login|passwd|read|write|write_batch|stats|db_list|db_create|db_drop"
     }
 }
 
@@ -262,8 +317,9 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
 }
 
 /// Shortest password the server stores, so a reset cannot leave a one-character
-/// secret behind.
-pub const MIN_PASSWORD_LEN: usize = 8;
+/// secret behind. Defined by the protocol crate so `passwd`, `users add`,
+/// `--bootstrap-admin`, `--reset-password` and the CLI all enforce one rule.
+pub const MIN_PASSWORD_LEN: usize = tinydb_proto_lib::MIN_PASSWORD_LEN;
 
 /// Change a password: the one op that lets a Standard account write to the
 /// Admin-only `#users` database.
@@ -285,11 +341,8 @@ async fn op_passwd(req: Request, session: &Session, state: &ServerState) -> Resp
     let Some(new_password) = req.new_password else {
         return Response::err(req.id, "passwd requires new_password");
     };
-    if new_password.len() < MIN_PASSWORD_LEN {
-        return Response::err(
-            req.id,
-            format!("password must be at least {MIN_PASSWORD_LEN} characters"),
-        );
+    if let Err(e) = users::check_password(&new_password) {
+        return Response::err(req.id, format!("{e:#}"));
     }
     let target = req.username.clone().unwrap_or_else(|| caller.clone());
     let must_prove = !role.is_admin();
@@ -405,6 +458,32 @@ pub fn require_admin(req: &Request, session: &Session) -> Result<Role, Response>
     Ok(role)
 }
 
+/// Writes go to a database that already exists, unless the caller is Admin.
+///
+/// Creating a database is the Admin-only `db_create` op: without this guard a
+/// Standard account could mint one implicitly by writing to a fresh name, which
+/// also spawns a writer thread and a file per name. The read path already
+/// refuses a missing database, so this keeps the two symmetrical. `#users`
+/// always exists, and an Admin keeps the shortcut (it owns the file layout).
+fn check_db_exists(
+    req: &Request,
+    role: Role,
+    state: &ServerState,
+    db: &str,
+) -> Result<(), Response> {
+    if role.is_admin() {
+        return Ok(());
+    }
+    match state.paths.db_path(db) {
+        Ok(path) if path.is_file() => Ok(()),
+        Ok(_) => Err(Response::err(
+            req.id,
+            format!("database '{db}' does not exist (an Admin creates databases)"),
+        )),
+        Err(e) => Err(Response::err(req.id, format!("{e:#}"))),
+    }
+}
+
 fn check_access(req: &Request, role: Role, is_read: bool) -> Result<String, Response> {
     let db = req.db.clone().unwrap_or_default();
     if db.is_empty() {
@@ -465,6 +544,9 @@ async fn op_write(req: Request, session: &Session, state: &ServerState) -> Respo
         Ok(db) => db,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_db_exists(&req, role, state, &db) {
+        return resp;
+    }
     let Some(sql) = req.sql else {
         return Response::err(req.id, "write requires sql");
     };
@@ -489,6 +571,9 @@ async fn op_write_batch(req: Request, session: &Session, state: &ServerState) ->
         Ok(db) => db,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_db_exists(&req, role, state, &db) {
+        return resp;
+    }
     let Some(sqls) = req.sqls else {
         return Response::err(req.id, "write_batch requires sqls: array of SQL strings");
     };

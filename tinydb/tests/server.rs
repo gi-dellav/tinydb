@@ -289,8 +289,9 @@ mod e2e {
             let paths = TinyPaths::from_root(root.clone());
             paths.ensure_dirs().unwrap();
             let config = Arc::new(config);
-            users::create_user_direct(&paths.users_db, &config, "root", "pw", Role::Admin).unwrap();
-            users::create_user_direct(&paths.users_db, &config, "bob", "pw", Role::Standard)
+            users::create_user_direct(&paths.users_db, &config, "root", "password", Role::Admin)
+                .unwrap();
+            users::create_user_direct(&paths.users_db, &config, "bob", "password", Role::Standard)
                 .unwrap();
             let acceptor =
                 tinydb::tls::acceptor(tinydb::tls::load_or_generate(&paths, false).unwrap());
@@ -463,8 +464,10 @@ mod e2e {
         half.username = Some("root".to_string());
         assert!(err_text(&c.send(half).await).contains("requires username and password"));
         assert!(err_text(&c.send(login("root", "nope")).await).contains("invalid credentials"));
-        assert!(err_text(&c.send(login("ghost", "pw")).await).contains("invalid credentials"));
-        let ok = c.send(login("root", "pw")).await;
+        assert!(
+            err_text(&c.send(login("ghost", "password")).await).contains("invalid credentials")
+        );
+        let ok = c.send(login("root", "password")).await;
         assert!(ok.ok);
         assert_eq!(ok.role.as_deref(), Some("Admin"));
 
@@ -594,7 +597,7 @@ mod e2e {
     async fn standard_users_are_bound_by_the_access_matrix() {
         let h = Harness::start(DbConfig::default()).await;
         let mut admin = h.connect().await;
-        assert!(admin.send(login("root", "pw")).await.ok);
+        assert!(admin.send(login("root", "password")).await.ok);
         assert!(admin.send(db_req(OP_DB_CREATE, "~shared")).await.ok);
         assert!(admin.send(db_req(OP_DB_CREATE, "shop")).await.ok);
         assert!(
@@ -608,7 +611,7 @@ mod e2e {
         );
 
         let mut bob = h.connect().await;
-        let logged = bob.send(login("bob", "pw")).await;
+        let logged = bob.send(login("bob", "password")).await;
         assert_eq!(logged.role.as_deref(), Some("Standard"));
         // Only the databases bob may open are advertised.
         assert_eq!(
@@ -637,6 +640,31 @@ mod e2e {
         h.stop().await;
     }
 
+    /// Creating a database is the Admin-only `db_create`; a Standard account
+    /// must not get one for free by writing to a name that does not exist.
+    #[tokio::test]
+    async fn only_admin_can_create_a_database_implicitly() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut admin = h.connect().await;
+        assert!(admin.send(login("root", "password")).await.ok);
+        assert!(admin.send(db_req(OP_DB_CREATE, "shop")).await.ok);
+
+        let mut bob = h.connect().await;
+        assert!(bob.send(login("bob", "password")).await.ok);
+        let err = err_text(&bob.send(write_req("ghost", "CREATE TABLE t(x)")).await);
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!h.paths.db_path("ghost").unwrap().exists());
+        let mut batch = db_req(OP_WRITE_BATCH, "ghost");
+        batch.sqls = Some(vec!["CREATE TABLE t(x)".to_string()]);
+        assert!(err_text(&bob.send(batch).await).contains("does not exist"));
+
+        // An existing database is still writable, and an Admin may still mint
+        // one by writing, as before.
+        assert!(bob.send(write_req("shop", "CREATE TABLE t(x)")).await.ok);
+        assert!(admin.send(write_req("fresh", "CREATE TABLE t(x)")).await.ok);
+        h.stop().await;
+    }
+
     #[tokio::test]
     async fn oversized_frames_are_cut_off_and_bad_handshakes_are_survived() {
         let h = Harness::start(DbConfig {
@@ -645,7 +673,7 @@ mod e2e {
         })
         .await;
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "pw")).await.ok);
+        assert!(c.send(login("root", "password")).await.ok);
         // One over-long line: the connection is closed instead of buffered.
         c.send_raw(&[b'x'; 2048]).await;
         c.send_raw(b"\n").await;
@@ -662,7 +690,7 @@ mod e2e {
         // A peer that connects and says nothing holds no permit forever.
         let silent = TcpStream::connect(h.addr).await.unwrap();
         let mut fresh = h.connect().await;
-        assert!(fresh.send(login("root", "pw")).await.ok);
+        assert!(fresh.send(login("root", "password")).await.ok);
         drop(silent);
         fresh.send_raw(b"\n").await;
         assert!(fresh.send(req(OP_STATS)).await.ok);
@@ -677,7 +705,7 @@ mod e2e {
         })
         .await;
         let mut first = h.connect().await;
-        assert!(first.send(login("root", "pw")).await.ok);
+        assert!(first.send(login("root", "password")).await.ok);
         // The permit is held for the whole connection: this one is refused.
         let extra = TcpStream::connect(h.addr).await.unwrap();
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -693,6 +721,75 @@ mod e2e {
         h.stop().await;
     }
 
+    /// A peer that connects and then says nothing must not pin a permit: with
+    /// `max_conns = 1` the handshake timeout has to hand it back.
+    #[tokio::test]
+    async fn a_silent_peer_gives_its_permit_back() {
+        let h = Harness::start(DbConfig {
+            max_conns: 1,
+            handshake_timeout_ms: 300,
+            ..DbConfig::default()
+        })
+        .await;
+        // The silent peer takes the only permit and never starts a handshake.
+        let _silent = TcpStream::connect(h.addr).await.unwrap();
+        // Give the listener a moment to accept and hand out the permit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Past the handshake timeout the permit is free again, so a real client
+        // is served. Poll instead of sleeping a fixed time: the exact instant
+        // the permit comes back is the server's business.
+        let mut served = None;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let tcp = TcpStream::connect(h.addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("tinydb").unwrap();
+            if let Ok(tls) = TlsConnector::from(h.client_config())
+                .connect(name, tcp)
+                .await
+            {
+                let (reader, writer) = tokio::io::split(tls);
+                served = Some(Client {
+                    reader: BufReader::new(reader),
+                    writer,
+                    next_id: 0,
+                });
+                break;
+            }
+        }
+        let mut c = served.expect("the permit came back after the handshake timeout");
+        assert!(c.send(login("root", "password")).await.ok);
+        h.stop().await;
+    }
+
+    /// An unauthenticated connection is closed once `auth_timeout_ms` passes,
+    /// and an authenticated one is left alone: a logged-in client may idle.
+    #[tokio::test]
+    async fn only_unauthenticated_connections_time_out() {
+        let h = Harness::start(DbConfig {
+            auth_timeout_ms: 300,
+            ..DbConfig::default()
+        })
+        .await;
+
+        // A handshake, then silence: the server closes the connection.
+        let mut idle = h.connect().await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut line = String::new();
+            idle.reader.read_line(&mut line).await.unwrap_or(0)
+        })
+        .await
+        .expect("the unauthenticated connection is closed");
+        assert_eq!(closed, 0);
+
+        // Logged in first: the same silence is fine.
+        let mut c = h.connect().await;
+        assert!(c.send(login("root", "password")).await.ok);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        c.send_raw(b"\n").await;
+        assert!(c.send(req(OP_STATS)).await.ok);
+        h.stop().await;
+    }
+
     #[tokio::test]
     async fn repeated_bad_logins_are_throttled_then_forgiven() {
         let h = Harness::start(DbConfig::default()).await;
@@ -702,11 +799,11 @@ mod e2e {
             assert!(err_text(&c.send(login("root", "nope")).await).contains("invalid credentials"));
         }
         // ...and the next call is refused before argon2 runs, right password or not.
-        let msg = err_text(&c.send(login("root", "pw")).await);
+        let msg = err_text(&c.send(login("root", "password")).await);
         assert!(msg.contains("too many failed logins"), "{msg}");
         // The wait expires on its own; a good login then clears the counter.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert!(c.send(login("root", "pw")).await.ok);
+        assert!(c.send(login("root", "password")).await.ok);
         assert!(c.send(req(OP_STATS)).await.ok);
         h.stop().await;
     }
@@ -715,7 +812,7 @@ mod e2e {
     async fn shutdown_drains_an_idle_connection_and_a_bare_handshake() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "pw")).await.ok);
+        assert!(c.send(login("root", "password")).await.ok);
         // A second peer that opens a socket but never starts the handshake.
         let _silent = TcpStream::connect(h.addr).await.unwrap();
         // Give the listener a moment to accept both before shutting down.
@@ -739,7 +836,7 @@ mod e2e {
     async fn a_standard_account_changes_its_own_password() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("bob", "pw")).await.ok);
+        assert!(c.send(login("bob", "password")).await.ok);
 
         // The current password is required, checked, and the new one is long
         // enough to be worth storing.
@@ -750,7 +847,7 @@ mod e2e {
                 .await,
         );
         assert!(msg.contains("invalid credentials"), "{msg}");
-        let msg = err_text(&c.send(passwd(None, Some("pw"), "short")).await);
+        let msg = err_text(&c.send(passwd(None, Some("password"), "short")).await);
         assert!(msg.contains("at least 8"), "{msg}");
 
         // #users stays Admin-only for everyone else: passwd is the one way a
@@ -765,11 +862,11 @@ mod e2e {
         assert!(msg.contains("admin-only"), "{msg}");
 
         assert!(
-            c.send(passwd(None, Some("pw"), "another-password"))
+            c.send(passwd(None, Some("password"), "another-password"))
                 .await
                 .ok
         );
-        assert!(err_text(&c.send(login("bob", "pw")).await).contains("invalid credentials"));
+        assert!(err_text(&c.send(login("bob", "password")).await).contains("invalid credentials"));
         assert!(c.send(login("bob", "another-password")).await.ok);
 
         // Another user's password is out of reach, even with the right own one.
@@ -785,7 +882,7 @@ mod e2e {
     async fn an_admin_resets_any_password_without_the_old_one() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "pw")).await.ok);
+        assert!(c.send(login("root", "password")).await.ok);
 
         // An Admin can already rewrite #users, so no old password is demanded.
         assert!(c.send(passwd(Some("bob"), None, "reset-by-admin")).await.ok);
@@ -796,7 +893,9 @@ mod e2e {
         assert!(c.send(passwd(None, None, "root-new-password")).await.ok);
 
         let mut bob = h.connect().await;
-        assert!(err_text(&bob.send(login("bob", "pw")).await).contains("invalid credentials"));
+        assert!(
+            err_text(&bob.send(login("bob", "password")).await).contains("invalid credentials")
+        );
         let ok = bob.send(login("bob", "reset-by-admin")).await;
         assert!(ok.ok);
         assert_eq!(ok.role.as_deref(), Some("Standard"));
@@ -807,7 +906,7 @@ mod e2e {
     async fn a_throttled_account_cannot_brute_force_its_own_password() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("bob", "pw")).await.ok);
+        assert!(c.send(login("bob", "password")).await.ok);
         for _ in 0..4 {
             let msg = err_text(
                 &c.send(passwd(None, Some("guess"), "another-password"))
@@ -817,7 +916,10 @@ mod e2e {
         }
         // Guessing is a login attempt: the same backoff applies, checked
         // before argon2 runs — even the right password waits now.
-        let msg = err_text(&c.send(passwd(None, Some("pw"), "another-password")).await);
+        let msg = err_text(
+            &c.send(passwd(None, Some("password"), "another-password"))
+                .await,
+        );
         assert!(msg.contains("too many failed logins"), "{msg}");
         h.stop().await;
     }

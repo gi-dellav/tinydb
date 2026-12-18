@@ -163,32 +163,32 @@ fn first_keyword(sql: &str) -> Option<String> {
     (end > 0).then(|| s[..end].to_ascii_uppercase())
 }
 
+/// True when a `;` sits outside every quoted region.
+///
+/// SQLite has no backslash escapes: a quoted region ends at the next quote of
+/// the same kind, and two in a row are an escaped quote that stays inside.
+/// `[...]` and `` `...` `` are quoted too, so a semicolon in an identifier does
+/// not count.
 fn contains_unquoted_semicolon(s: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev_backslash = false;
-    for c in s.chars() {
-        if in_single {
-            if c == '\'' && !prev_backslash {
-                // handle '' escape: peek not available, treat doubled quote as staying inside
-                in_single = false;
+    let mut chars = s.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                if chars.peek() == Some(&q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
             }
-            prev_backslash = false;
-            continue;
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '[' => quote = Some(']'),
+                ';' => return true,
+                _ => {}
+            },
         }
-        if in_double {
-            if c == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        match c {
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            ';' => return true,
-            _ => {}
-        }
-        prev_backslash = c == '\\';
     }
     false
 }
@@ -582,11 +582,19 @@ pub enum WriteReq {
 
 /// Lifecycle state of one database's writer queue.
 pub enum Slot {
-    Active(mpsc::Sender<WriteReq>),
+    /// A live writer. `generation` names the thread that owns the slot, so an
+    /// exiting writer releases exactly its own entry and never a successor's.
+    Active {
+        tx: mpsc::Sender<WriteReq>,
+        generation: u64,
+    },
     /// An admin operation is closing this DB: no new writes are accepted
     /// until the name is usable again (or removed).
     Closing,
 }
+
+/// Source of [`Slot`] generations; only uniqueness matters.
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct WriteRegistry {
@@ -640,7 +648,7 @@ impl WriteRegistry {
         let sender = {
             let mut map = self.inner.lock().unwrap();
             match map.insert(db.to_string(), Slot::Closing) {
-                Some(Slot::Active(tx)) => Some(tx),
+                Some(Slot::Active { tx, .. }) => Some(tx),
                 _ => None,
             }
         };
@@ -664,30 +672,40 @@ impl WriteRegistry {
         }
     }
 
-    fn sender_for(&self, db: &str) -> anyhow::Result<mpsc::Sender<WriteReq>> {
+    /// The queue to send to, plus the generation of the writer behind it (so a
+    /// failed send can retire exactly that slot).
+    fn sender_for(&self, db: &str) -> anyhow::Result<(mpsc::Sender<WriteReq>, u64)> {
         // Fail fast on bad names before spawning anything.
         self.paths.db_path(db)?;
         let mut map = self.inner.lock().unwrap();
         match map.get(db) {
-            Some(Slot::Active(tx)) => return Ok(tx.clone()),
+            Some(Slot::Active { tx, generation }) => return Ok((tx.clone(), *generation)),
             Some(Slot::Closing) => anyhow::bail!(
                 "database '{db}' is being modified by an administrator; retry shortly"
             ),
             None => {}
         }
         let (tx, rx) = mpsc::channel::<WriteReq>();
-        map.insert(db.to_string(), Slot::Active(tx.clone()));
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        map.insert(
+            db.to_string(),
+            Slot::Active {
+                tx: tx.clone(),
+                generation,
+            },
+        );
         drop(map);
         let paths = self.paths.clone();
         let config = self.config.clone();
         let stats = self.stats.clone();
+        let owner = self.inner.clone();
         let db_name = db.to_string();
         let handle = std::thread::Builder::new()
             .name(format!("tinydb-write-{db_name}"))
-            .spawn(move || writer_loop(paths, config, stats, db_name, rx))
+            .spawn(move || writer_loop(paths, config, stats, db_name, rx, owner, generation))
             .context("spawn writer thread")?;
         self.handles.lock().unwrap().insert(db.to_string(), handle);
-        Ok(tx)
+        Ok((tx, generation))
     }
 
     /// Enqueue a write for `db` and wait for its own-transaction result.
@@ -699,16 +717,24 @@ impl WriteRegistry {
         sql: String,
         params: Vec<Value>,
     ) -> anyhow::Result<WriteResult> {
-        let tx = self.sender_for(db)?;
+        let (tx, generation) = self.sender_for(db)?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(WriteReq::One {
-            stmt: WriteStmt::new(sql, params),
-            reply: reply_tx,
-        })
-        .map_err(|_| anyhow::anyhow!("write queue closed"))?;
-        let inner = reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("write worker dropped"))?;
+        if tx
+            .send(WriteReq::One {
+                stmt: WriteStmt::new(sql, params),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            release_writer_slot(&self.inner, db, generation);
+            anyhow::bail!("write queue closed");
+        }
+        let inner = reply_rx.await.map_err(|_| {
+            // The writer is gone (panicked or exited): retire its slot so the
+            // next write opens a fresh one instead of failing forever.
+            release_writer_slot(&self.inner, db, generation);
+            anyhow::anyhow!("write worker dropped")
+        })?;
         inner.map_err(|e| anyhow::anyhow!("{e}"))
     }
 
@@ -725,17 +751,44 @@ impl WriteRegistry {
         if stmts.len() > 10_000 {
             anyhow::bail!("write_batch limited to 10,000 statements per call");
         }
-        let tx = self.sender_for(db)?;
+        let (tx, generation) = self.sender_for(db)?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(WriteReq::Batch {
-            stmts,
-            reply: reply_tx,
-        })
-        .map_err(|_| anyhow::anyhow!("write queue closed"))?;
-        let inner = reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("write worker dropped"))?;
+        if tx
+            .send(WriteReq::Batch {
+                stmts,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            release_writer_slot(&self.inner, db, generation);
+            anyhow::bail!("write queue closed");
+        }
+        let inner = reply_rx.await.map_err(|_| {
+            release_writer_slot(&self.inner, db, generation);
+            anyhow::anyhow!("write worker dropped")
+        })?;
         inner.map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+/// How long an idle writer waits for a job before re-checking whether it is
+/// still needed.
+const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Idle ticks (≈60 s) before a writer hands its thread, connection and slot
+/// back: names no one writes to must not hold a thread and a file forever.
+const IDLE_EXIT_TICKS: u32 = 300;
+
+/// Retire the slot a writer owns, and only that one: a successor's slot has a
+/// different generation and is left alone.
+fn release_writer_slot(owner: &Mutex<HashMap<String, Slot>>, db: &str, generation: u64) {
+    let mut map = owner.lock().unwrap();
+    let mine = matches!(
+        map.get(db),
+        Some(Slot::Active { generation: g, .. }) if *g == generation
+    );
+    if mine {
+        map.remove(db);
     }
 }
 
@@ -803,21 +856,40 @@ fn writer_loop(
     stats: Arc<Stats>,
     db: String,
     rx: mpsc::Receiver<WriteReq>,
+    owner: Arc<Mutex<HashMap<String, Slot>>>,
+    generation: u64,
 ) {
     let mut conn = match open_writer_conn(&paths, &config, &db) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("writer for {db} failed to open: {e:#}; draining queue with errors");
-            for job in rx {
-                match job {
-                    WriteReq::One { reply, .. } => {
-                        let _ = reply.send(Err(format!("{e:#}")));
+            // Keep answering until the caller stops asking, but do not hold a
+            // thread forever for a database that cannot be opened at all.
+            let msg = format!("{e:#}");
+            let mut idle: u32 = 0;
+            loop {
+                match rx.recv_timeout(IDLE_TICK) {
+                    Ok(job) => {
+                        idle = 0;
+                        match job {
+                            WriteReq::One { reply, .. } => {
+                                let _ = reply.send(Err(msg.clone()));
+                            }
+                            WriteReq::Batch { reply, .. } => {
+                                let _ = reply.send(Err(msg.clone()));
+                            }
+                        }
                     }
-                    WriteReq::Batch { reply, .. } => {
-                        let _ = reply.send(Err(format!("{e:#}")));
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        idle += 1;
+                        if idle >= IDLE_EXIT_TICKS {
+                            break;
+                        }
                     }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
+            release_writer_slot(&owner, &db, generation);
             return;
         }
     };
@@ -829,7 +901,7 @@ fn writer_loop(
     // Also runs once on shutdown.
     let mut idle_streak: u32 = 0;
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+        match rx.recv_timeout(IDLE_TICK) {
             Ok(job) => {
                 idle_streak = 0;
                 // Group commit: fold everything already queued into ONE
@@ -857,6 +929,13 @@ fn writer_loop(
                 if idle_streak == 5 {
                     DbConfig::checkpoint(&conn);
                     DbConfig::optimize(&conn);
+                }
+                if idle_streak >= IDLE_EXIT_TICKS {
+                    // Idle long enough: hand the thread, the connection and the
+                    // slot back. The next write opens a fresh writer.
+                    DbConfig::checkpoint(&conn);
+                    release_writer_slot(&owner, &db, generation);
+                    return;
                 }
                 continue;
             }
