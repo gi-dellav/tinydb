@@ -45,9 +45,14 @@ fn sme_defaults_take_effect() {
     assert_eq!(cfg.mmap_mb, 256);
     assert!(cfg.read_pool_size <= 8);
     assert_eq!(STATEMENT_CACHE_CAPACITY, 256);
-    assert_eq!(cfg.write_timeout_ms, 7_500);
-    assert_eq!(cfg.read_timeout_ms, 30_000);
+    assert_eq!(cfg.write_timeout_ms, 15_000);
+    assert_eq!(cfg.read_timeout_ms, 60_000);
+    assert_eq!(cfg.max_conns, 512);
+    assert_eq!(cfg.max_line_bytes, 8 * 1024 * 1024);
+    assert_eq!(cfg.max_rows, 256 * 1024);
     assert_eq!(cfg.max_result_bytes, MAX_RESULT_BYTES);
+    // A 256k-row result of ordinary rows must not hit the byte ceiling first.
+    assert!(MAX_RESULT_BYTES >= cfg.max_rows * 200);
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     cfg.apply(&conn).unwrap();
     let cache: i64 = conn

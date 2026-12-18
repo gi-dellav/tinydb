@@ -53,8 +53,10 @@ pub struct DbConfig {
     pub max_result_bytes: usize,
 }
 
-/// Hard cap on bytes buffered for one read result.
-pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on bytes buffered for one read result. Sized so the default
+/// 256k `max_rows` cap still fits for ordinary (sub-256 B) rows: the row cap
+/// is the one an operator reasons about, so the byte cap must not bind first.
+pub const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cap the on-disk WAL, in bytes.
 pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
@@ -77,16 +79,16 @@ impl Default for DbConfig {
     fn default() -> Self {
         Self {
             sync_full: true,
-            max_rows: 0,
+            max_rows: 256 * 1024,
             temp_store_memory: true,
             cache_mb: 64,
             mmap_mb: 256,
             read_pool_size: default_read_pool(),
             slow_ms: 100,
-            max_conns: 64,
-            max_line_bytes: 1024 * 1024,
-            read_timeout_ms: 30_000,
-            write_timeout_ms: 7_500,
+            max_conns: 512,
+            max_line_bytes: 8 * 1024 * 1024,
+            read_timeout_ms: 60_000,
+            write_timeout_ms: 15_000,
             handshake_timeout_ms: 10_000,
             auth_timeout_ms: 30_000,
             max_result_bytes: MAX_RESULT_BYTES,

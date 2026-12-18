@@ -30,13 +30,13 @@ every_s = 3600                 # snapshot every DB this often, 0 = manual only
 # upload_cmd = "rclone sync {dir} b2:acme-tinydb"   # {dir} = <root>/backups
 
 [limits]
-max_rows = 0                   # max rows per response, 0 = no limit
+max_rows = 262144              # max rows per response, 0 = no limit
 slow_ms = 100                  # log queries slower than this
-max_conns = 64                 # concurrent clients, 1..4096
-max_line_bytes = 1048576       # max bytes per request line, >= 1024
-read_timeout_ms = 30000        # 0 = no limit
-write_timeout_ms = 7500        # 0 = no limit
-max_result_bytes = 16777216    # 0 = no limit, max 16 MiB
+max_conns = 512                # concurrent clients, 1..4096
+max_line_bytes = 8388608       # max bytes per request line, >= 1024
+read_timeout_ms = 60000        # 0 = no limit
+write_timeout_ms = 15000       # 0 = no limit
+max_result_bytes = 67108864    # 0 = no limit, max 64 MiB
 handshake_timeout_ms = 10000   # drop a peer that never finishes TLS, 0 = no limit
 auth_timeout_ms = 30000        # require the first login this soon, 0 = no limit
 ```

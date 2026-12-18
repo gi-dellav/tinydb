@@ -131,7 +131,7 @@ pub struct LimitsSection {
     /// Require the first login within this many ms of connecting (0 = no limit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_timeout_ms: Option<u64>,
-    /// Cap on bytes buffered for one read result (0 = no limit, max 16 MiB).
+    /// Cap on bytes buffered for one read result (0 = no limit, max 64 MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_result_bytes: Option<usize>,
 }
