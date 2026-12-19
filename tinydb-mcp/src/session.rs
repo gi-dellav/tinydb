@@ -100,6 +100,9 @@ pub enum Connector {
 struct Slot {
     session: tokio::sync::Mutex<Option<Session>>,
     role: Mutex<Option<String>>,
+    /// The clock reading when this slot was last handed out; the smallest one
+    /// is evicted first when the cache is full.
+    last_used: AtomicU64,
 }
 
 pub struct Backend {
@@ -107,6 +110,7 @@ pub struct Backend {
     cache: Mutex<HashMap<String, std::sync::Arc<Slot>>>,
     connector: Connector,
     connects: AtomicU64,
+    clock: AtomicU64,
 }
 
 impl Backend {
@@ -116,6 +120,7 @@ impl Backend {
             cache: Mutex::new(HashMap::new()),
             connector: Connector::Tls,
             connects: AtomicU64::new(0),
+            clock: AtomicU64::new(0),
         }
     }
 
@@ -126,12 +131,18 @@ impl Backend {
             cache: Mutex::new(HashMap::new()),
             connector: Connector::Fake(Mutex::new(clients.into())),
             connects: AtomicU64::new(0),
+            clock: AtomicU64::new(0),
         }
     }
 
     /// Number of connections opened so far (tests assert reuse with it).
     pub fn connect_count(&self) -> u64 {
         self.connects.load(Ordering::Relaxed)
+    }
+
+    /// Number of identities currently remembered (capped by `max_sessions`).
+    pub fn session_count(&self) -> usize {
+        self.cache.lock().unwrap().len()
     }
 
     /// Role reported by the last successful login for this identity.
@@ -154,10 +165,24 @@ impl Backend {
         let slot = self.slot(identity);
         let mut guard = slot.session.lock().await;
         if guard.is_none() {
-            let mut session = self.open(identity, timeout).await?;
-            let role = session.login(identity).await?;
-            *slot.role.lock().unwrap() = Some(role);
-            *guard = Some(session);
+            // Connecting and logging in are two round-trips that a peer can
+            // stall as long as it likes, so both live under one deadline: a
+            // silent server must not hold this identity's slot forever.
+            let opened = tokio::time::timeout(timeout, self.dial(identity)).await;
+            match opened {
+                Ok(Ok((session, role))) => {
+                    *slot.role.lock().unwrap() = Some(role);
+                    *guard = Some(session);
+                }
+                Ok(Err(e)) => {
+                    self.forget_role(&slot);
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.forget_role(&slot);
+                    return Err(timed_out("handshake", timeout));
+                }
+            }
         }
         let Some(session) = guard.as_mut() else {
             return Err(ClientError::Protocol("session vanished mid-request".into()));
@@ -195,6 +220,9 @@ impl Backend {
             if let Some(mut session) = guard.take() {
                 session.close().await;
             }
+            // A closed session must not keep claiming the role it logged in
+            // with: `server_status` would report an account that is gone.
+            self.forget_role(&slot);
         }
     }
 
@@ -202,38 +230,56 @@ impl Backend {
         *slot.role.lock().unwrap() = None;
     }
 
-    /// Get or create the slot for `identity`, evicting the whole cache when it
-    /// grows past the cap (a few dozen sessions is already unusual).
+    /// Get or create the slot for `identity`. At the cap the least recently
+    /// used slot is evicted — one identity's arrival must not close everyone
+    /// else's session.
     fn slot(&self, identity: &Identity) -> std::sync::Arc<Slot> {
         let key = identity.key();
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.cache.lock().unwrap();
         if let Some(slot) = cache.get(&key) {
+            slot.last_used.store(now, Ordering::Relaxed);
             return slot.clone();
         }
-        if cache.len() >= self.target.max_sessions {
-            cache.clear();
+        if cache.len() >= self.target.max_sessions.max(1) {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                cache.remove(&oldest);
+            }
         }
         let slot = std::sync::Arc::new(Slot {
             session: tokio::sync::Mutex::new(None),
             role: Mutex::new(None),
+            last_used: AtomicU64::new(now),
         });
         cache.insert(key, slot.clone());
         slot
     }
 
-    async fn open(&self, _identity: &Identity, timeout: Duration) -> Result<Session, ClientError> {
+    /// Connect and log in, yielding the live session and the role it settled
+    /// on. The caller bounds this with a timeout.
+    async fn dial(&self, identity: &Identity) -> Result<(Session, String), ClientError> {
+        let mut session = self.open(identity).await?;
+        let role = session.login(identity).await?;
+        Ok((session, role))
+    }
+
+    async fn open(&self, _identity: &Identity) -> Result<Session, ClientError> {
         self.connects.fetch_add(1, Ordering::Relaxed);
         match &self.connector {
             Connector::Tls => {
-                let connect = RawClient::connect(
+                // `connect` includes the TCP and TLS handshakes; it has no
+                // deadline of its own, so it lives inside the caller's.
+                let client = RawClient::connect(
                     &self.target.host,
                     self.target.port,
                     (*self.target.tls).clone(),
-                );
-                let client = tokio::time::timeout(timeout, connect)
-                    .await
-                    .map_err(|_| timed_out("connect", timeout))?
-                    .map_err(|e| ClientError::Io(std::io::Error::other(format!("{e:#}"))))?;
+                )
+                .await
+                .map_err(|e| ClientError::Io(std::io::Error::other(format!("{e:#}"))))?;
                 Ok(Session::Tls(client))
             }
             #[cfg(test)]
@@ -669,5 +715,78 @@ mod tests {
             });
         }
         assert!(backend.cache.lock().unwrap().len() <= 4);
+    }
+
+    #[test]
+    fn the_least_recently_used_identity_is_evicted_at_the_cap() {
+        let backend = Backend::with_fake(target(), vec![]);
+        let ids: Vec<Identity> = (0..5)
+            .map(|i| Identity {
+                user: format!("u{i}"),
+                password: "pw".into(),
+            })
+            .collect();
+        for id in &ids[..4] {
+            backend.slot(id);
+        }
+        // Touching the first makes the second the oldest.
+        backend.slot(&ids[0]);
+        backend.slot(&ids[4]);
+
+        let cache = backend.cache.lock().unwrap();
+        assert_eq!(cache.len(), 4, "the cap still holds");
+        assert!(cache.contains_key(&ids[0].key()), "recently used survived");
+        assert!(!cache.contains_key(&ids[1].key()), "only the oldest left");
+        assert!(cache.contains_key(&ids[2].key()));
+        assert!(cache.contains_key(&ids[3].key()));
+        assert!(cache.contains_key(&ids[4].key()));
+    }
+
+    #[tokio::test]
+    async fn a_login_that_never_answers_times_out_and_frees_the_slot() {
+        // A peer that accepts the connection and answers nothing: the
+        // challenge round-trip is outside `send`, so it needs its own deadline.
+        let (silent_client, silent_server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _open = silent_server;
+            std::future::pending::<()>().await;
+        });
+        let (good, _) = script("Admin", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![RawClient::new(silent_client), good]);
+        let id = identity();
+
+        let err = backend
+            .run(&id, stats_req(), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("handshake timed out"), "{err}");
+        assert!(backend.role(&id).is_none());
+
+        // The slot was released, so the next call dials the second connection.
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.connect_count(), 2);
+        assert_eq!(backend.role(&id).as_deref(), Some("Admin"));
+    }
+
+    #[tokio::test]
+    async fn closing_the_backend_forgets_the_roles_it_reported() {
+        let (client, _) = script("Admin", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![client]);
+        let id = identity();
+        backend
+            .run(&id, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.role(&id).as_deref(), Some("Admin"));
+
+        backend.close().await;
+        assert!(
+            backend.role(&id).is_none(),
+            "a closed session must not keep reporting the role it logged in with"
+        );
+        assert_eq!(backend.session_count(), 1, "the slot is still remembered");
     }
 }

@@ -44,7 +44,7 @@ pub fn read_output(resp: &Response, max_rows: usize) -> Output {
     }
     if truncated {
         text.push_str(&format!(
-            "\n(showing {shown} of {} rows; raise --max-rows or narrow the query)",
+            "\n(showing {shown} of {} rows; narrow the query with LIMIT/OFFSET to see the rest)",
             rows.len()
         ));
     }
@@ -219,6 +219,9 @@ mod tests {
         assert_eq!(out.data["truncated"], json!(true));
         assert_eq!(out.data["row_count"], json!(5));
         assert!(out.text.contains("showing 2 of 5 rows"), "{}", out.text);
+        // The advice has to be something the caller can actually do.
+        assert!(out.text.contains("LIMIT/OFFSET"), "{}", out.text);
+        assert!(!out.text.contains("--max-rows"), "{}", out.text);
     }
 
     #[test]

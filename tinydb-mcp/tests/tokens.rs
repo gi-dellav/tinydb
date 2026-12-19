@@ -108,6 +108,83 @@ fn a_world_readable_token_file_is_refused() {
 }
 
 #[test]
+fn a_token_written_with_stray_spaces_is_still_a_token() {
+    let path = token_file("trim", r#"{"tokens": {"  tok-a  ": "prod"}}"#);
+    let tokens = Tokens::load(&path).unwrap();
+    assert_eq!(
+        tokens.resolve("tok-a").map(|i| i.user),
+        Some("alice".into())
+    );
+    assert_eq!(
+        tokens.resolve(" tok-a ").map(|i| i.user),
+        Some("alice".into())
+    );
+}
+
+#[test]
+fn editing_the_token_file_takes_effect_without_a_restart() {
+    let path = token_file("reload", r#"{"tokens": {"tok-a": "prod"}}"#);
+    let tokens = Tokens::load(&path).unwrap();
+    assert!(tokens.resolve("tok-a").is_some());
+    assert!(tokens.resolve("tok-b").is_none());
+
+    // A token added to the file works on the next request.
+    std::fs::write(&path, r#"{"tokens": {"tok-a": "prod", "tok-b": "prod"}}"#).unwrap();
+    assert!(
+        tokens.resolve("tok-b").is_some(),
+        "the new token was picked up"
+    );
+    assert_eq!(tokens.len(), 2);
+
+    // Deleting a line revokes that client, without restarting the server.
+    std::fs::write(&path, r#"{"tokens": {"tok-b": "prod"}}"#).unwrap();
+    assert!(
+        tokens.resolve("tok-a").is_none(),
+        "the deleted token is gone"
+    );
+    assert!(
+        tokens.resolve("tok-b").is_some(),
+        "the other one still works"
+    );
+}
+
+#[test]
+fn a_token_file_that_disappears_revokes_every_token() {
+    let path = token_file("reload-missing", r#"{"tokens": {"tok-a": "prod"}}"#);
+    let tokens = Tokens::load(&path).unwrap();
+    assert!(tokens.resolve("tok-a").is_some());
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        tokens.resolve("tok-a").is_none(),
+        "an unreadable token file must fail closed"
+    );
+
+    // Putting it back restores the same token.
+    std::fs::write(&path, r#"{"tokens": {"tok-a": "prod"}}"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(tokens.resolve("tok-a").is_some(), "and it recovers");
+}
+
+#[test]
+fn a_token_file_that_stops_parsing_revokes_every_token() {
+    let path = token_file("reload-bad", r#"{"tokens": {"tok-a": "prod"}}"#);
+    let tokens = Tokens::load(&path).unwrap();
+    assert!(tokens.resolve("tok-a").is_some());
+
+    std::fs::write(&path, "not json at all, not even close").unwrap();
+    assert!(
+        tokens.resolve("tok-a").is_none(),
+        "a file we cannot trust grants nothing"
+    );
+    assert_eq!(tokens.len(), 0);
+}
+
+#[test]
 fn debug_output_never_contains_a_token() {
     let path = token_file("debug", r#"{"tokens": {"tok-secret": "prod"}}"#);
     let auth = Auth::Token(Arc::new(Tokens::load(&path).unwrap()));

@@ -11,15 +11,18 @@
 //!   and can be revoked by removing one line from the token file.
 //!
 //! The token file is a secret store, so anything but `0600` is refused rather
-//! than silently accepted.
+//! than silently accepted. It is re-read whenever it changes on disk, so
+//! deleting a line revokes that client without a restart.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use serde::Deserialize;
 use tinydb_client_lib::store::Store;
+use tinydb_proto_lib::scram::ct_eq;
 
 use crate::session::Identity;
 
@@ -51,6 +54,7 @@ struct File {
 }
 
 /// One token and the saved server it unlocks.
+#[derive(Clone)]
 pub struct Entry {
     /// The secret itself. Never printed: see [`Tokens`]'s `Debug`.
     token: String,
@@ -58,75 +62,127 @@ pub struct Entry {
     pub identity: Identity,
 }
 
-/// Token -> saved server -> identity, resolved once at startup so a bad token
-/// file fails before the server ever accepts a connection.
+/// Token -> saved server -> identity, read at startup so a bad token file fails
+/// before the server ever accepts a connection, and re-read when it changes.
 pub struct Tokens {
-    entries: Vec<Entry>,
+    path: PathBuf,
+    entries: RwLock<Vec<Entry>>,
+    /// (mtime, length) of the file as last read. Anything else means the file
+    /// was edited, truncated or removed: a revoke must not need a restart.
+    seen: Mutex<Option<(Option<SystemTime>, u64)>>,
 }
 
 impl std::fmt::Debug for Tokens {
     /// The entries hold the tokens themselves: count them, never print them.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tokens")
-            .field("entries", &self.entries.len())
+            .field("entries", &self.len())
             .finish()
     }
 }
 
 impl Tokens {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        require_private(path)?;
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let file: File =
-            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        if file.tokens.is_empty() {
-            anyhow::bail!("{} lists no tokens", path.display());
+        let entries = read_entries(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries: RwLock::new(entries),
+            seen: Mutex::new(stamp(path)),
+        })
+    }
+
+    /// Re-read the file if it changed. A file that is gone, unreadable, no
+    /// longer private or no longer valid revokes every token: failing closed is
+    /// the only safe answer to a token file we cannot trust.
+    fn refresh(&self) {
+        let now = stamp(&self.path);
+        let mut seen = self.seen.lock().unwrap();
+        if *seen == now {
+            return;
         }
-        let store = Store::open();
-        let mut entries = Vec::with_capacity(file.tokens.len());
-        for (token, profile) in file.tokens {
-            if token.trim().is_empty() {
-                anyhow::bail!("{} has an empty token", path.display());
+        *seen = now;
+        match read_entries(&self.path) {
+            Ok(entries) => {
+                eprintln!(
+                    "tinydb-mcp: reloaded {} ({} token(s))",
+                    self.path.display(),
+                    entries.len()
+                );
+                *self.entries.write().unwrap() = entries;
             }
-            let identity = identity_from_profile(&store, &profile).with_context(|| {
-                format!("token for saved server '{profile}' in {}", path.display())
-            })?;
-            entries.push(Entry {
-                token,
-                profile,
-                identity,
-            });
+            Err(e) => {
+                eprintln!(
+                    "tinydb-mcp: {e:#} — refusing every token until {} is fixed",
+                    self.path.display()
+                );
+                self.entries.write().unwrap().clear();
+            }
         }
-        Ok(Self { entries })
     }
 
     /// The entry behind `token`, or `None`.
     ///
-    /// Every entry is compared in full and in constant time, so neither timing
-    /// nor an early exit says how close a probe was to a real token.
-    pub fn entry(&self, token: &str) -> Option<&Entry> {
+    /// Every entry is compared in full, so an early exit does not say how close
+    /// a probe came to a real token.
+    pub fn entry(&self, token: &str) -> Option<Entry> {
+        self.refresh();
         let token = token.trim();
+        let entries = self.entries.read().unwrap();
         let mut hit = None;
-        for entry in &self.entries {
+        for entry in entries.iter() {
             if ct_eq(entry.token.as_bytes(), token.as_bytes()) {
-                hit = Some(entry);
+                hit = Some(entry.clone());
             }
         }
         hit
     }
 
     pub fn resolve(&self, token: &str) -> Option<Identity> {
-        self.entry(token).map(|e| e.identity.clone())
+        self.entry(token).map(|e| e.identity)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.read().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
+}
+
+/// The file's identity as far as "was it changed?" is concerned. `None` means
+/// it is not there (or cannot be stat'ed), which is itself a change.
+fn stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn read_entries(path: &Path) -> anyhow::Result<Vec<Entry>> {
+    require_private(path)?;
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let file: File =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    if file.tokens.is_empty() {
+        anyhow::bail!("{} lists no tokens", path.display());
+    }
+    let store = Store::open();
+    let mut entries = Vec::with_capacity(file.tokens.len());
+    for (token, profile) in file.tokens {
+        // A probe is trimmed before it is compared, so a token written with
+        // stray spaces would otherwise be a credential nothing can present.
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            anyhow::bail!("{} has an empty token", path.display());
+        }
+        let identity = identity_from_profile(&store, &profile)
+            .with_context(|| format!("token for saved server '{profile}' in {}", path.display()))?;
+        entries.push(Entry {
+            token,
+            profile,
+            identity,
+        });
+    }
+    Ok(entries)
 }
 
 /// The saved profile is the only place a tinydb password lives.
@@ -169,31 +225,28 @@ fn require_private(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Equal-length-independent, branch-free-on-content comparison.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() as u64 ^ b.len() as u64;
-    for i in 0..a.len().max(b.len()) {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= u64::from(x ^ y);
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
-    use super::ct_eq;
+    use super::stamp;
+    use std::path::Path;
 
     #[test]
-    fn constant_time_compare_agrees_with_equality() {
-        assert!(ct_eq(b"", b""));
-        assert!(ct_eq(b"abc", b"abc"));
-        assert!(!ct_eq(b"abc", b"abd"));
-        assert!(!ct_eq(b"abc", b"ab"));
-        assert!(!ct_eq(b"", b"a"));
-        assert!(!ct_eq(b"a", b""));
-        // 256 bytes vs 0 must not wrap the length difference to zero.
-        assert!(!ct_eq(&[0u8; 256], b""));
-        assert!(!ct_eq(&[0u8; 256], &[0u8; 255]));
+    fn a_missing_file_has_no_stamp() {
+        assert!(stamp(Path::new("/nonexistent/tinydb/tokens.json")).is_none());
+    }
+
+    #[test]
+    fn editing_a_file_changes_its_stamp() {
+        let dir = std::env::temp_dir().join(format!("tinydb-mcp-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tokens.json");
+        std::fs::write(&path, "{}").unwrap();
+        let before = stamp(&path);
+        assert!(before.is_some());
+        std::fs::write(&path, r#"{"tokens": {"a": "b"}}"#).unwrap();
+        assert_ne!(stamp(&path), before, "a rewritten file is a new version");
+        std::fs::remove_file(&path).unwrap();
+        assert!(stamp(&path).is_none(), "a deleted file is a change too");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

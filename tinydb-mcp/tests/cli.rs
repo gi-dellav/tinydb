@@ -243,6 +243,41 @@ fn http_on_a_public_address_without_a_public_url_is_refused() {
 }
 
 #[test]
+fn a_narrowing_gate_without_allow_admin_says_it_does_nothing() {
+    let dir = root("gate-warn");
+    for (flag, name) in [
+        ("--no-destructive", "--no-destructive"),
+        ("--no-backup", "--no-backup"),
+    ] {
+        let out = mcp(
+            &dir,
+            &["--insecure", "--user", "alice", "--password", "pw", flag],
+        );
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("{name} has no effect without --allow-admin")),
+            "{flag}: {err}"
+        );
+        assert!(out.stdout.is_empty(), "stdout is the MCP wire");
+    }
+    // With --allow-admin the flag is doing something, so there is no warning.
+    let out = mcp(
+        &dir,
+        &[
+            "--insecure",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--allow-admin",
+            "--no-destructive",
+        ],
+    );
+    assert!(!stderr(&out).contains("has no effect"), "{}", stderr(&out));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_unknown_saved_profile_is_a_clear_error() {
     let dir = root("unknown-profile");
     let out = mcp(&dir, &["--server", "prod"]);

@@ -10,7 +10,7 @@ the database as MCP tools, so an assistant can inspect schemas and run SQL.
 
 | Tool | Gate | What it does |
 |---|---|---|
-| `server_status` | — | target, account role, active gates, limits, connection health |
+| `server_status` | — | target, account role, active gates, limits, session cache, connection health |
 | `server_stats` | — | reads/writes/batches counters, averages, slow counts, read-pool hits |
 | `list_databases` | — | databases your account can open (`#...` hidden for non-admins) |
 | `list_tables` | — | tables and views in one database |
@@ -84,9 +84,17 @@ printf '{"tokens": {"%s": "prod"}}\n' "$(openssl rand -hex 32)" > ~/.tinydb/toke
 ```
 
 A token names a whole saved server — host, port, pinned certificate, user and
-password — so `--server`, `--user`, `--password` and `--trust-cert` are not
-needed. `TINYDB_TOKEN` and `TINYDB_AUTH=token` work too. The file must be `0600`
-(anything else is refused); revoke a client by deleting its line.
+password — so `--server`, `--user`, `--password`, `--host`, `--port`,
+`--trust-cert` and `--insecure` are not needed and are refused rather than
+layered on top: overriding part of the target would send that saved password
+somewhere the token never named. `TINYDB_TOKEN` and `TINYDB_AUTH=token` work
+too. The file must be `0600` (anything else is refused).
+
+Revoke a client by deleting its line: the file is re-read whenever it changes
+on disk, so a revoke takes effect on the next request rather than at the next
+restart. A file that has been removed, stopped parsing or lost its `0600` mode
+revokes *every* token until it is fixed — a token file that cannot be trusted
+grants nothing.
 
 ## Several users: `--http`
 
@@ -137,8 +145,9 @@ tinydb-mcp --http 127.0.0.1:8765 --public-url https://mcp.example.com \
            --host db.internal:4777 --trust-cert /etc/tinydb-mcp/db.pem
 ```
 
-`--public-url` makes that one `Host` the only accepted one (and its origin the
-only accepted browser `Origin`), which is what stops DNS-rebinding against the
+`--public-url` adds that one `Host` to the accepted ones (loopback stays
+accepted, so a local health check still works) and makes its origin the only
+accepted browser `Origin`, which is what stops DNS-rebinding against the
 endpoint; the 401 challenge names it too. Without `--public-url` only loopback
 `Host` headers are accepted, and binding a non-loopback address is refused
 outright — exposure is opt-in, never accidental.
@@ -179,9 +188,16 @@ the two calls that cannot be undone. Backup op codes are Admin-only server-side
 and only exist in a tinydb built with its `backup` feature; without it the
 server's own "backups are not supported by this build" is passed through.
 
-Limits: `--max-rows` (default 200) caps rows per query and `--max-batch`
-(default 100) caps statements per batch; `--timeout-read-ms` /
-`--timeout-write-ms` bound each request.
+Limits: `--max-rows` (default 200) caps rows per query, `--max-batch`
+(default 100) caps statements per batch, and `--max-sessions` (default 32) caps
+how many callers' tinydb sessions are kept alive at once (the least recently
+used one is dropped when a new caller arrives). `--timeout-read-ms` /
+`--timeout-write-ms` bound each request, and must be at least 1: they also
+cover connecting and logging in, so a server that accepts a connection and
+says nothing cannot hold a session forever.
+
+`--no-destructive` and `--no-backup` only narrow the admin tools, so passing
+either without `--allow-admin` does nothing and says so on stderr.
 
 ## Notes
 

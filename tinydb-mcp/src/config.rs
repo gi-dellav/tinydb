@@ -16,24 +16,6 @@ use tinydb_client_lib::store::{DEFAULT_PORT, Store};
 use crate::auth::{Auth, Tokens};
 use crate::session::Identity;
 
-pub const INSTRUCTIONS: &str = "\
-tinydb is a SQLite-backed database server. Use `server_status` first: it reports \
-which limits and safety gates this server was started with.\n\
-\n\
-Reads: `list_databases`, `list_tables`, `describe_table`, then `read_query` with \
-ordinary SQLite SQL (`SELECT`/`WITH`/`EXPLAIN`). Always pass values as `params` \
-instead of splicing them into the SQL text.\n\
-\n\
-Writes take effect immediately and cannot be undone; use `write_batch` when several \
-statements must succeed or fail together.\n\
-\n\
-`list_backups` and `backup_database` snapshot a database; `restore_database` and \
-`delete_backup` are the only calls that destroy one, and both need `confirm: true`.\n\
-\n\
-Databases whose name starts with `#` are admin-only; names starting with `~` are \
-read-only for non-admin accounts. `list_databases` only ever shows what your account \
-can open.";
-
 #[derive(Debug, Parser)]
 #[command(
     name = "tinydb-mcp",
@@ -118,11 +100,15 @@ pub struct Args {
     #[arg(long, default_value_t = 100, value_name = "N")]
     pub max_batch: usize,
 
-    /// Timeout for read requests.
+    /// Distinct callers whose tinydb session is kept alive at once.
+    #[arg(long, default_value_t = 32, value_name = "N")]
+    pub max_sessions: usize,
+
+    /// Timeout for read requests, ms (at least 1; 0 would fail every call).
     #[arg(long, default_value_t = 30_000, value_name = "MS")]
     pub timeout_read_ms: u64,
 
-    /// Timeout for write requests.
+    /// Timeout for write requests, ms (at least 1; 0 would fail every call).
     #[arg(long, default_value_t = 10_000, value_name = "MS")]
     pub timeout_write_ms: u64,
 
@@ -267,6 +253,32 @@ impl Config {
         if args.max_batch == 0 {
             anyhow::bail!("--max-batch must be at least 1");
         }
+        if args.max_sessions == 0 {
+            anyhow::bail!("--max-sessions must be at least 1");
+        }
+        // A zero timeout is a deadline that has already passed: every call
+        // would answer "did not answer within 0ms" instead of meaning "no
+        // limit", so it is refused rather than silently accepted.
+        if args.timeout_read_ms == 0 {
+            anyhow::bail!("--timeout-read-ms must be at least 1");
+        }
+        if args.timeout_write_ms == 0 {
+            anyhow::bail!("--timeout-write-ms must be at least 1");
+        }
+        // These two only narrow the admin tools, so without --allow-admin they
+        // cover tools that are already refused: say so instead of letting the
+        // operator believe a gate is doing something.
+        if args.no_destructive && !args.allow_admin {
+            eprintln!(
+                "warning: --no-destructive has no effect without --allow-admin: \
+                 restore_database and delete_backup are already disabled"
+            );
+        } else if args.no_backup && !args.allow_admin {
+            eprintln!(
+                "warning: --no-backup has no effect without --allow-admin: \
+                 every backup tool is already disabled"
+            );
+        }
         let transport = match &args.http {
             Some(addr) => Transport::Http(addr.clone()),
             None => Transport::Stdio,
@@ -296,7 +308,31 @@ impl Config {
             );
         }
         let tokens = match (args.auth, &args.token_file) {
-            (AuthMode::Token, Some(path)) => Some(Arc::new(Tokens::load(path)?)),
+            (AuthMode::Token, Some(path)) => {
+                // Over stdio the token names the whole target, so nothing may
+                // override part of it: honouring `--host`, `--trust-cert` or
+                // `--user` on top would send the saved password to a server
+                // (or past a certificate) the token never named.
+                if args.http.is_none() {
+                    if args.server.is_some() {
+                        anyhow::bail!(
+                            "--server and --auth token name the same thing: a token already \
+                             selects a server saved with `tinydb-cli server add`"
+                        );
+                    }
+                    let overrides = token_overrides(&args);
+                    if !overrides.is_empty() {
+                        anyhow::bail!(
+                            "{} cannot be combined with --auth token: the token already \
+                             selects the saved server (host, port, certificate and identity), \
+                             and overriding part of it would send that password somewhere \
+                             the token did not name",
+                            overrides.join(", ")
+                        );
+                    }
+                }
+                Some(Arc::new(Tokens::load(path)?))
+            }
             (AuthMode::Token, None) => anyhow::bail!(
                 "--auth token needs --token-file PATH: a 0600 JSON file shaped \
                  `{{\"tokens\": {{\"<token>\": \"<saved server>\"}}}}`"
@@ -322,12 +358,6 @@ impl Config {
             // Over HTTP the token arrives per request, so there is no fixed one.
             (Some(_), true) => None,
             (Some(tokens), false) => {
-                if args.server.is_some() {
-                    anyhow::bail!(
-                        "--server and --auth token name the same thing: a token already \
-                         selects a server saved with `tinydb-cli server add`"
-                    );
-                }
                 let raw = args.token.clone().ok_or_else(|| {
                     anyhow::anyhow!(
                         "--auth token over stdio needs --token (or TINYDB_TOKEN): a stdio \
@@ -429,7 +459,7 @@ impl Config {
                     port,
                     tls,
                     credentials,
-                    max_sessions: 32,
+                    max_sessions: args.max_sessions,
                 },
                 gates: Gates {
                     read_only: args.read_only,
@@ -452,6 +482,24 @@ impl Config {
             transport,
         ))
     }
+}
+
+/// Flags that would override part of the server a `--token` already names.
+fn token_overrides(args: &Args) -> Vec<&'static str> {
+    [
+        ("--user", args.user.is_some()),
+        ("--password", args.password.is_some()),
+        ("--password-file", args.password_file.is_some()),
+        ("--host", args.host.is_some()),
+        ("--port", args.port.is_some()),
+        ("--trust-cert", args.trust_cert.is_some()),
+        ("--fetch-cert", args.fetch_cert),
+        ("--fingerprint", args.fingerprint.is_some()),
+        ("--insecure", args.insecure),
+    ]
+    .into_iter()
+    .filter_map(|(flag, set)| set.then_some(flag))
+    .collect()
 }
 
 /// The same certificate precedence `tinydb-cli` uses, minus the store write.
@@ -685,6 +733,112 @@ mod tests {
         a.max_batch = 0;
         let err = Config::resolve(a).await.unwrap_err().to_string();
         assert!(err.contains("--max-batch must be at least 1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn zero_timeouts_are_refused_because_they_would_fail_every_call() {
+        let mut a = base();
+        a.timeout_read_ms = 0;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(
+            err.contains("--timeout-read-ms must be at least 1"),
+            "{err}"
+        );
+
+        let mut a = base();
+        a.timeout_write_ms = 0;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(
+            err.contains("--timeout-write-ms must be at least 1"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_sessions_is_carried_and_zero_is_refused() {
+        let mut a = base();
+        a.max_sessions = 0;
+        let err = Config::resolve(a).await.unwrap_err().to_string();
+        assert!(err.contains("--max-sessions must be at least 1"), "{err}");
+
+        let mut a = base();
+        a.max_sessions = 7;
+        let (cfg, _) = Config::resolve(a).await.unwrap();
+        assert_eq!(cfg.target.max_sessions, 7);
+
+        let (cfg, _) = Config::resolve(base()).await.unwrap();
+        assert_eq!(cfg.target.max_sessions, 32, "the default");
+    }
+
+    /// A stdio token names the whole server, so every flag that would send the
+    /// saved password somewhere else is refused rather than ignored.
+    #[tokio::test]
+    async fn a_stdio_token_refuses_every_flag_that_overrides_the_named_server() {
+        type SetFlag = fn(&mut Args);
+        let cases: [(&str, SetFlag); 10] = [
+            ("--server", |a| a.server = Some("prod".into())),
+            ("--user", |a| a.user = Some("bob".into())),
+            ("--password", |a| a.password = Some("pw".into())),
+            ("--password-file", |a| {
+                a.password_file = Some(PathBuf::from("/tmp/pw"))
+            }),
+            ("--host", |a| a.host = Some("10.0.0.9".into())),
+            ("--port", |a| a.port = Some(1)),
+            ("--trust-cert", |a| {
+                a.trust_cert = Some(PathBuf::from("/tmp/cert.pem"))
+            }),
+            ("--fetch-cert", |a| a.fetch_cert = true),
+            ("--fingerprint", |a| {
+                a.fingerprint = Some("sha256:00".into())
+            }),
+            ("--insecure", |a| a.insecure = true),
+        ];
+        for (flag, set) in cases {
+            let mut a = Args::parse_from([
+                "tinydb-mcp",
+                "--auth",
+                "token",
+                "--token-file",
+                "/tmp/nowhere.json",
+                "--token",
+                "tok",
+            ]);
+            set(&mut a);
+            let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+            if flag == "--server" {
+                assert!(err.contains("name the same thing"), "{flag}: {err}");
+            } else {
+                assert!(
+                    err.contains("cannot be combined with --auth token"),
+                    "{flag}: {err}"
+                );
+                assert!(err.contains(flag), "{flag}: {err}");
+            }
+        }
+    }
+
+    /// Over HTTP the token arrives per request, so `--host`/`--insecure` are
+    /// still how the process names its one tinydb server.
+    #[tokio::test]
+    async fn a_http_token_still_takes_the_target_flags() {
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--http",
+            "127.0.0.1:8765",
+            "--auth",
+            "token",
+            "--token-file",
+            "/tmp/nowhere.json",
+            "--host",
+            "db.lan",
+        ]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(!err.contains("cannot be combined"), "{err}");
+        assert!(
+            err.contains("nowhere.json"),
+            "it got as far as the file: {err}"
+        );
     }
 
     #[tokio::test]

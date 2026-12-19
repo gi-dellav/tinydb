@@ -42,7 +42,9 @@ pub struct ReadQuery {
     /// Values bound to `?1`, `?2`, ... Never splice values into the SQL text.
     #[serde(default)]
     pub params: Vec<Value>,
-    /// Rows to return; clamped to the server's --max-rows.
+    /// Rows to return; clamped to this server's --max-rows. The server still
+    /// sends every row its own cap allows, so page with LIMIT/OFFSET when the
+    /// table is larger than that.
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -178,6 +180,12 @@ impl TinyDb {
                 "write timeout: {}ms",
                 self.config.limits.write_timeout.as_millis()
             ),
+            format!("max sessions: {}", self.config.target.max_sessions),
+            format!(
+                "sessions cached: {} (connections opened: {})",
+                self.backend.session_count(),
+                self.backend.connect_count()
+            ),
         ];
         if self.config.gates.read_only {
             lines.push("write_query and write_batch will refuse.".to_string());
@@ -212,6 +220,9 @@ impl TinyDb {
             "destructive_tools": !self.config.gates.no_destructive,
             "max_rows": self.config.limits.max_rows,
             "max_batch": self.config.limits.max_batch,
+            "max_sessions": self.config.target.max_sessions,
+            "sessions": self.backend.session_count(),
+            "connections": self.backend.connect_count(),
         }));
         Ok(result)
     }
@@ -261,7 +272,6 @@ impl TinyDb {
             Ok(id) => id,
             Err(message) => return Ok(Output::error(message)),
         };
-        let expect = Response::ok;
         let resp = match self
             .call(
                 &identity,
@@ -281,7 +291,6 @@ impl TinyDb {
         };
         let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
         result.structured_content = Some(serde_json::json!({ "databases": names }));
-        let _ = expect;
         Ok(result)
     }
 
@@ -1585,6 +1594,24 @@ mod tests {
         let body = text(&result);
         assert!(body.contains("backup tools: false"), "{body}");
         assert!(body.contains("every backup tool will refuse"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn server_status_reports_the_session_cache() {
+        let mut ok = Response::ok(0);
+        ok.stats = Some(json!({}));
+        let harness = Harness::new(writable(), vec![ok]).await;
+        let result = harness.call("server_status", json!({})).await;
+        let body = text(&result);
+        assert!(body.contains("max sessions: 4"), "{body}");
+        assert!(
+            body.contains("sessions cached: 1 (connections opened: 1)"),
+            "one identity, one connection: {body}"
+        );
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["max_sessions"], json!(4));
+        assert_eq!(structured["sessions"], json!(1));
+        assert_eq!(structured["connections"], json!(1));
     }
 
     #[tokio::test]

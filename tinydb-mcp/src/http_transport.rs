@@ -38,12 +38,7 @@ pub async fn serve(addr: &str, template: TinyDb, config: &Config) -> anyhow::Res
     // Without --public-url, rmcp's default loopback-only Host list applies,
     // which stops DNS-rebinding attacks against a local server. Behind a proxy
     // the Host is the public name, so --public-url pins exactly that one.
-    let server_config = match &config.public_url {
-        Some(public) => base
-            .with_allowed_hosts([public.host.clone()])
-            .with_allowed_origins([public.origin.clone()]),
-        None => base,
-    };
+    let server_config = dns_rebinding_guard(base, config.public_url.as_ref());
     let service = StreamableHttpService::new(
         move || Ok(template.clone()),
         LocalSessionManager::default().into(),
@@ -76,6 +71,28 @@ pub async fn serve(addr: &str, template: TinyDb, config: &Config) -> anyhow::Res
     );
     axum::serve(listener, router).await.context("http server")?;
     Ok(())
+}
+
+/// Which `Host` (and browser `Origin`) a request may carry. Without
+/// `--public-url` rmcp's loopback-only list applies. With it, the public name
+/// is added — and the loopback names stay, so a local health check is not
+/// mistaken for a DNS-rebinding attack. Only the public origin may be a
+/// browser's.
+fn dns_rebinding_guard(
+    base: StreamableHttpServerConfig,
+    public: Option<&PublicUrl>,
+) -> StreamableHttpServerConfig {
+    match public {
+        Some(public) => base
+            .with_allowed_hosts([
+                public.host.clone(),
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ])
+            .with_allowed_origins([public.origin.clone()]),
+        None => base,
+    }
 }
 
 /// Validate the per-client token and hand the resolved [`Identity`] to the tool
@@ -143,6 +160,27 @@ mod tests {
         assert_eq!(bearer_value("abc"), None);
         assert_eq!(bearer_value("Bearer "), None);
         assert_eq!(bearer_value(""), None);
+    }
+
+    #[test]
+    fn the_public_host_joins_the_loopback_hosts_instead_of_replacing_them() {
+        let base = StreamableHttpServerConfig::default();
+        assert_eq!(base.allowed_hosts, ["localhost", "127.0.0.1", "::1"]);
+
+        let public = PublicUrl {
+            origin: "https://db.example.com".into(),
+            host: "db.example.com".into(),
+        };
+        let config = dns_rebinding_guard(base, Some(&public));
+        for want in ["db.example.com", "localhost", "127.0.0.1", "::1"] {
+            assert!(
+                config.allowed_hosts.iter().any(|h| h == want),
+                "{want} is accepted: {:?}",
+                config.allowed_hosts
+            );
+        }
+        assert!(!config.allowed_hosts.iter().any(|h| h == "evil.example"));
+        assert_eq!(config.allowed_origins, ["https://db.example.com"]);
     }
 
     #[test]
