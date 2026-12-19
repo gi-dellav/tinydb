@@ -28,6 +28,22 @@ the database as MCP tools, so an assistant can inspect schemas and run SQL.
 Every result carries a text table *and* `structuredContent`, so both chat clients
 and structured agents can consume it.
 
+A failed call is the same shape: `isError: true`, the message as text, and
+`structuredContent: {"error": {"kind": …, "message": …}}`. `kind` lets an agent
+decide what to do instead of matching the message:
+
+| `kind` | Meaning | What fixes it |
+|---|---|---|
+| `gated` | a safety flag refused (`--read-only`, `--allow-admin`, `--no-backup`, `--no-destructive`) or a batch over `--max-batch` | the operator restarting the server, or a smaller batch |
+| `confirm` | a destructive call without `confirm: true` | calling again with `confirm: true` |
+| `credentials` | no usable credentials, or tinydb rejected them | a different account/token |
+| `server` | tinydb answered with an error of its own (SQL error, `forbidden`, unknown database) | fixing the SQL or the account's role |
+| `transport` | the call never reached tinydb (connect failed, timed out, bad frame) | retrying — the next call reconnects |
+| `not_found` | an unknown table or view | `list_tables` |
+
+Messages are passed through verbatim; the kind is extra information, never a
+replacement for the wording.
+
 ## One user: stdio
 
 This is what Claude Desktop, Cursor and `mcp-inspector` launch.

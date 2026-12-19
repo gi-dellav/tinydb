@@ -23,8 +23,10 @@ use tinydb_proto_lib::{
     OP_DB_RESTORE, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request, Response,
 };
 
+use tinydb_client_lib::error::ClientError;
+
 use crate::config::Config;
-use crate::format::{self, Output};
+use crate::format::{self, ErrorKind, Output, ToolError};
 use crate::session::{Backend, Identity};
 
 #[derive(Clone)]
@@ -155,7 +157,7 @@ impl TinyDb {
             .await
         {
             Ok(_) => "ok".to_string(),
-            Err(message) => message,
+            Err(e) => e.message,
         };
         let role = self.backend.role(&identity);
         let mut lines = vec![
@@ -357,9 +359,9 @@ impl TinyDb {
         if let Some(columns) = data.get("columns").and_then(Value::as_array)
             && columns.is_empty()
         {
-            return Ok(Output::error(format!(
+            return Ok(Output::error(ToolError::not_found(format!(
                 "no table or view named '{table}' in '{db}'"
-            )));
+            ))));
         }
         let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(
             text.trim_end().to_string(),
@@ -466,11 +468,11 @@ impl TinyDb {
         }
         let cap = self.config.limits.max_batch;
         if sqls.len() > cap {
-            return Ok(Output::error(format!(
+            return Ok(Output::error(ToolError::gated(format!(
                 "batch has {} statements but this server allows at most {cap} \
                  (--max-batch); split it into several calls",
                 sqls.len()
-            )));
+            ))));
         }
         let mut req = Request::new(OP_WRITE_BATCH);
         req.db = Some(db);
@@ -545,10 +547,10 @@ impl TinyDb {
             return Ok(Output::error(message));
         }
         if !confirm {
-            return Ok(Output::error(format!(
+            return Ok(Output::error(ToolError::confirm(format!(
                 "refusing to drop '{db}': every row in it is lost and the deletion \
                  cannot be undone. Call again with confirm=true if that is intended."
-            )));
+            ))));
         }
         let mut req = Request::new(OP_DB_DROP);
         req.db = Some(db.clone());
@@ -626,7 +628,12 @@ impl TinyDb {
             Ok(resp) => {
                 let info = match resp.backup {
                     Some(info) => *info,
-                    None => return Ok(Output::error("tinydb took no snapshot")),
+                    None => {
+                        return Ok(Output::error(ToolError::new(
+                            ErrorKind::Server,
+                            "tinydb took no snapshot",
+                        )));
+                    }
                 };
                 let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(
                     format::backup_line(&info),
@@ -668,11 +675,11 @@ impl TinyDb {
             return Ok(Output::error(message));
         }
         if !confirm {
-            return Ok(Output::error(format!(
+            return Ok(Output::error(ToolError::confirm(format!(
                 "refusing to restore '{db}' from '{backup}': its current contents are \
                  replaced and the change cannot be rolled back. Call again with \
                  confirm=true if that is intended."
-            )));
+            ))));
         }
         let mut req = Request::new(OP_DB_RESTORE);
         req.db = Some(db.clone());
@@ -728,10 +735,10 @@ impl TinyDb {
             return Ok(Output::error(message));
         }
         if !confirm {
-            return Ok(Output::error(format!(
+            return Ok(Output::error(ToolError::confirm(format!(
                 "refusing to delete snapshot '{backup}' of '{db}': a deleted snapshot \
                  cannot be recovered. Call again with confirm=true if that is intended."
-            )));
+            ))));
         }
         let mut req = Request::new(OP_DB_BACKUP_DELETE);
         req.db = Some(db.clone());
@@ -760,52 +767,54 @@ impl TinyDb {
 
     /// Who is calling: the fixed identity in stdio mode, the request's
     /// `Authorization` header in HTTP mode.
-    fn identity(&self, ctx: &RequestContext<RoleServer>) -> Result<Identity, String> {
+    fn identity(&self, ctx: &RequestContext<RoleServer>) -> Result<Identity, ToolError> {
         if let Some(identity) = &self.config.target.credentials {
             return Ok(identity.clone());
         }
-        identity_from_request(&self.config.auth, ctx)
+        identity_from_request(&self.config.auth, ctx).map_err(ToolError::credentials)
     }
 
-    fn write_refusal(&self) -> Option<String> {
+    fn write_refusal(&self) -> Option<ToolError> {
         self.config.gates.read_only.then(|| {
-            "refused: this server was started with --read-only, so no write can be \
-             sent to tinydb. Ask the operator to restart it without --read-only."
-                .to_string()
+            ToolError::gated(
+                "refused: this server was started with --read-only, so no write can be \
+                 sent to tinydb. Ask the operator to restart it without --read-only.",
+            )
         })
     }
 
-    fn admin_refusal(&self) -> Option<String> {
+    fn admin_refusal(&self) -> Option<ToolError> {
         (!self.config.gates.allow_admin).then(|| {
-            "refused: database lifecycle and backup tools are disabled. Ask the \
-             operator to restart this server with --allow-admin (and an Admin tinydb \
-             account)."
-                .to_string()
+            ToolError::gated(
+                "refused: database lifecycle and backup tools are disabled. Ask the \
+                 operator to restart this server with --allow-admin (and an Admin tinydb \
+                 account).",
+            )
         })
     }
 
     /// Every backup tool is Admin-only server-side, so `--allow-admin` gates
     /// them too; `--no-backup` drops them regardless.
-    fn backup_refusal(&self) -> Option<String> {
+    fn backup_refusal(&self) -> Option<ToolError> {
         if self.config.gates.no_backup {
-            return Some(
+            return Some(ToolError::gated(
                 "refused: this server was started with --no-backup, so no backup can be \
                  listed, taken, restored or deleted. Ask the operator to restart it \
-                 without --no-backup."
-                    .to_string(),
-            );
+                 without --no-backup.",
+            ));
         }
         self.admin_refusal()
     }
 
     /// The two backup calls that cannot be undone. Writes stay available, so
     /// `--read-only` is not what stops these.
-    fn destructive_refusal(&self) -> Option<String> {
+    fn destructive_refusal(&self) -> Option<ToolError> {
         self.config.gates.no_destructive.then(|| {
-            "refused: this server was started with --no-destructive, so restore_database \
-             and delete_backup are unavailable. Writes and new backups still work; ask \
-             the operator if a restore is really needed."
-                .to_string()
+            ToolError::gated(
+                "refused: this server was started with --no-destructive, so restore_database \
+                 and delete_backup are unavailable. Writes and new backups still work; ask \
+                 the operator if a restore is really needed.",
+            )
         })
     }
 
@@ -815,7 +824,7 @@ impl TinyDb {
         db: &str,
         sql: &str,
         params: &[Value],
-    ) -> Result<Response, String> {
+    ) -> Result<Response, ToolError> {
         let mut req = Request::new(OP_READ);
         req.db = Some(db.to_string());
         req.sql = Some(sql.to_string());
@@ -825,19 +834,26 @@ impl TinyDb {
     }
 
     /// One request, timeout, and every failure rendered for the user. A
-    /// transport failure is reported once; the next call reconnects.
+    /// transport failure is reported once; the next call reconnects. The kind
+    /// comes from `ClientError`'s own variants, never from the message text.
     async fn call(
         &self,
         identity: &Identity,
         req: Request,
         timeout: Duration,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, ToolError> {
         self.backend.run(identity, req, timeout).await.map_err(|e| {
-            if e.is_credentials_error() {
+            let kind = match &e {
+                ClientError::Auth { .. } => ErrorKind::Credentials,
+                ClientError::Server { .. } => ErrorKind::Server,
+                ClientError::Io(_) | ClientError::Protocol(_) => ErrorKind::Transport,
+            };
+            let message = if e.is_credentials_error() {
                 format!("tinydb rejected these credentials: {e}")
             } else {
                 e.to_string()
-            }
+            };
+            ToolError::new(kind, message)
         })
     }
 }
@@ -950,7 +966,13 @@ worth being able to undo.
 restore databases. The last two are irreversible and need `confirm: true`.
 
 Databases whose name starts with '#' are admin-only; names starting with '~' are read-only \
-for non-admin accounts. `list_databases` only shows what your account can open."
+for non-admin accounts. `list_databases` only shows what your account can open.
+
+A failed call returns the message as text plus `structuredContent.error = { kind, \
+message }`. `kind` is one of `gated` (a safety flag refuses; only the operator can \
+change it), `confirm` (a destructive call without `confirm: true`), `credentials`, \
+`server` (tinydb said no: a SQL error or `forbidden`), `transport` (the call never \
+reached tinydb; the next call reconnects) or `not_found`."
 )]
 impl ServerHandler for TinyDb {}
 
@@ -1112,10 +1134,49 @@ mod tests {
         _server: tokio::task::JoinHandle<()>,
     }
 
+    /// A scripted tinydb that refuses the login exchange: the client must see a
+    /// credentials error, not a server or transport one.
+    fn script_rejecting_login() -> (RawClient<tokio::io::DuplexStream>, Seen) {
+        let (client_side, server_side) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(server_side);
+            let mut lines = BufReader::new(&mut rd);
+            let mut line = String::new();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let req = decode_request(line.trim_end()).unwrap();
+            let reply = Response::err(req.id, "invalid credentials");
+            let _ = wr
+                .write_all(encode_response(&reply).unwrap().as_bytes())
+                .await;
+        });
+        (RawClient::new(client_side), Seen::default())
+    }
+
     impl Harness {
         async fn new(gates: Gates, replies: Vec<Response>) -> Self {
             let (tinydb, seen) = script(replies);
-            let backend = Arc::new(Backend::with_fake(target(), vec![tinydb]));
+            Self::with_clients(gates, vec![tinydb], seen).await
+        }
+
+        /// The tinydb account's password is wrong: every call fails at login.
+        async fn rejecting_login(gates: Gates) -> Self {
+            let (tinydb, seen) = script_rejecting_login();
+            Self::with_clients(gates, vec![tinydb], seen).await
+        }
+
+        /// Nothing to connect to: every call fails to reach tinydb.
+        async fn without_tinydb(gates: Gates) -> Self {
+            Self::with_clients(gates, vec![], Seen::default()).await
+        }
+
+        async fn with_clients(
+            gates: Gates,
+            clients: Vec<RawClient<tokio::io::DuplexStream>>,
+            seen: Seen,
+        ) -> Self {
+            let backend = Arc::new(Backend::with_fake(target(), clients));
             let tool = TinyDb::new(config(gates), backend);
             let (server_io, client_io) = tokio::io::duplex(64 * 1024);
             // Both sides handshake at once: the server waits for `initialize`,
@@ -1174,6 +1235,17 @@ mod tests {
 
     fn failed(result: &CallToolResult) -> bool {
         result.is_error.unwrap_or(false)
+    }
+
+    /// The machine-readable reason a tool call failed.
+    fn kind(result: &CallToolResult) -> String {
+        result
+            .structured_content
+            .as_ref()
+            .expect("structured error")["error"]["kind"]
+            .as_str()
+            .expect("error.kind")
+            .to_string()
     }
 
     // --- authorization parsing -------------------------------------------
@@ -1891,6 +1963,7 @@ mod tests {
             .call("write_query", json!({"db": "shop", "sql": "DELETE FROM u"}))
             .await;
         assert!(!failed(&second), "{}", text(&second));
+        assert_eq!(kind(&first), "server", "tinydb's own error keeps its kind");
 
         let seen = harness.tinydb_saw().await;
         assert_eq!(
@@ -1900,5 +1973,113 @@ mod tests {
             1,
             "one login exchange"
         );
+    }
+
+    // --- structured errors ------------------------------------------------
+
+    /// The structured error is the same wording as the text: the kind is extra
+    /// information, never a replacement for the message.
+    fn error_message(result: &CallToolResult) -> String {
+        result.structured_content.as_ref().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn gates_confirmations_and_missing_tables_carry_their_kind() {
+        let harness = Harness::new(read_only(), vec![]).await;
+        let result = harness
+            .call("write_query", json!({"db": "shop", "sql": "DELETE FROM t"}))
+            .await;
+        assert!(failed(&result));
+        assert_eq!(kind(&result), "gated");
+        assert_eq!(error_message(&result), text(&result));
+
+        let harness = Harness::new(writable(), vec![]).await;
+        let result = harness.call("create_database", json!({"db": "shop"})).await;
+        assert_eq!(kind(&result), "gated");
+
+        let harness = Harness::new(admin(), vec![]).await;
+        let result = harness
+            .call("drop_database", json!({"db": "shop", "confirm": false}))
+            .await;
+        assert_eq!(kind(&result), "confirm");
+        assert!(text(&result).contains("confirm=true"), "{}", text(&result));
+
+        let harness = Harness::new(admin_without_destruction(), vec![]).await;
+        let result = harness
+            .call(
+                "delete_backup",
+                json!({"db": "shop", "backup": "b1", "confirm": true}),
+            )
+            .await;
+        assert_eq!(kind(&result), "gated");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_table_is_a_not_found_error() {
+        let empty = |columns: &[&str]| {
+            let mut r = Response::ok(0);
+            r.columns = Some(columns.iter().map(|c| c.to_string()).collect());
+            r.rows = Some(vec![]);
+            r
+        };
+        let harness = Harness::new(
+            writable(),
+            vec![
+                empty(&["cid", "name"]),
+                empty(&["seq", "name"]),
+                empty(&["id", "seq"]),
+            ],
+        )
+        .await;
+        let result = harness
+            .call("describe_table", json!({"db": "shop", "table": "nope"}))
+            .await;
+        assert!(failed(&result));
+        assert_eq!(kind(&result), "not_found");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_login_is_a_credentials_error() {
+        let harness = Harness::rejecting_login(writable()).await;
+        let result = harness.call("list_databases", json!({})).await;
+        assert!(failed(&result));
+        assert_eq!(kind(&result), "credentials");
+        assert!(
+            text(&result).contains("rejected these credentials"),
+            "{}",
+            text(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_cannot_be_opened_is_a_transport_error() {
+        let harness = Harness::without_tinydb(writable()).await;
+        let result = harness.call("server_stats", json!({})).await;
+        assert!(failed(&result));
+        assert_eq!(kind(&result), "transport");
+        // A failed connection is still reported in `server_status`, with the
+        // role it does not have.
+        let status = harness.call("server_status", json!({})).await;
+        assert!(
+            text(&status).contains("role: not connected yet"),
+            "{}",
+            text(&status)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_refusal_keeps_the_server_wording_and_kind() {
+        let harness = Harness::new(
+            writable(),
+            vec![Response::err(0, "forbidden: #users is admin-only")],
+        )
+        .await;
+        let result = harness.call("list_tables", json!({"db": "#users"})).await;
+        assert_eq!(kind(&result), "server");
+        assert_eq!(text(&result), "forbidden: #users is admin-only");
+        assert_eq!(error_message(&result), text(&result));
     }
 }

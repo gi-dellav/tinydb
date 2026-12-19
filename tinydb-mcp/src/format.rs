@@ -23,8 +23,86 @@ impl Output {
         result
     }
 
-    pub fn error(message: impl Into<String>) -> CallToolResult {
-        CallToolResult::error(vec![ContentBlock::text(message.into())])
+    /// A failed call: the message for a chat client, the same message plus its
+    /// [`ErrorKind`] in `structuredContent` for an agent that branches instead
+    /// of string-matching.
+    pub fn error(e: impl Into<ToolError>) -> CallToolResult {
+        let e = e.into();
+        let mut result = CallToolResult::error(vec![ContentBlock::text(e.message.clone())]);
+        result.structured_content = Some(json!({
+            "error": { "kind": e.kind.as_str(), "message": e.message }
+        }));
+        result
+    }
+}
+
+/// Why a call failed. The message is the gate's or tinydb's own wording,
+/// passed through verbatim; the kind is what a structured agent needs to know
+/// whether retrying, fixing the SQL or asking the operator is the way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// A local safety gate refused: `--read-only`, `--allow-admin`,
+    /// `--no-backup` or `--no-destructive`. Only the operator can change it.
+    Gated,
+    /// A destructive call arrived without `confirm: true`.
+    Confirm,
+    /// This request carried no usable credentials, or tinydb rejected them.
+    Credentials,
+    /// tinydb answered with an error of its own: a SQL error, `forbidden`, an
+    /// unknown database. The connection is healthy.
+    Server,
+    /// The connection failed, timed out or spoke something untrustworthy. The
+    /// next call reconnects; the failed one was not retried.
+    Transport,
+    /// What was asked for does not exist (an unknown table, a snapshot the
+    /// server did not produce).
+    NotFound,
+}
+
+impl ErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorKind::Gated => "gated",
+            ErrorKind::Confirm => "confirm",
+            ErrorKind::Credentials => "credentials",
+            ErrorKind::Server => "server",
+            ErrorKind::Transport => "transport",
+            ErrorKind::NotFound => "not_found",
+        }
+    }
+}
+
+/// A tool-level failure: the message for humans, the kind for agents.
+#[derive(Debug, Clone)]
+pub struct ToolError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl ToolError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// A local gate refused; the operator has to change the flag.
+    pub fn gated(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Gated, message)
+    }
+
+    /// A destructive call without `confirm: true`.
+    pub fn confirm(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Confirm, message)
+    }
+
+    pub fn credentials(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Credentials, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::NotFound, message)
     }
 }
 
@@ -282,5 +360,27 @@ mod tests {
         let result = out.into_result();
         assert_eq!(result.is_error, Some(false));
         assert_eq!(result.structured_content.unwrap()["row_count"], json!(1));
+    }
+
+    #[test]
+    fn an_error_result_carries_its_kind_and_the_message_verbatim() {
+        let message = "refused: this server was started with --read-only";
+        let result = Output::error(ToolError::gated(message));
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert_eq!(text, message);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["error"]["kind"], json!("gated"));
+        assert_eq!(structured["error"]["message"], json!(message));
+    }
+
+    #[test]
+    fn every_kind_has_a_stable_wire_name() {
+        assert_eq!(ErrorKind::Gated.as_str(), "gated");
+        assert_eq!(ErrorKind::Confirm.as_str(), "confirm");
+        assert_eq!(ErrorKind::Credentials.as_str(), "credentials");
+        assert_eq!(ErrorKind::Server.as_str(), "server");
+        assert_eq!(ErrorKind::Transport.as_str(), "transport");
+        assert_eq!(ErrorKind::NotFound.as_str(), "not_found");
     }
 }
