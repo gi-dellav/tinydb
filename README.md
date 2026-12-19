@@ -162,9 +162,8 @@ How a password is checked:
   nothing but a HMAC — an unknown name gets a stand-in salt, so the challenge
   does not reveal which accounts exist.
 
-Verifiers written by an earlier tinydb are a different format and cannot be
-converted (only a password can make one): recreate the user with `users add`,
-`users passwd` as an Admin, or `--reset-password`.
+The exchange is specified in [AUTH.md](AUTH.md); the connection, framing and
+every op are in [WIRE.md](WIRE.md).
 
 Nothing is logged in plaintext, and no message in the protocol has a field a
 password could travel in: `login`, `passwd` and `user_add` all take a proof or
@@ -176,3 +175,11 @@ Locked out of the only Admin account? Start the server once with
 `--reset-password admin:NEWPASS`. It runs as the server account, which already
 owns `users.db` — `--bootstrap-admin` cannot help there, since it only fires on
 an empty users table.
+
+## Releases
+
+One version for the whole workspace lives in `Cargo.toml` (`[workspace.package]`):
+every crate inherits it, and `tinydb --version`, `tinydb-cli --version` and
+`tinydb-mcp --version` print it. Pushing a `v*` tag whose name is that version
+builds the binaries, packs them with a `SHA256SUMS` file and publishes the
+GitHub release; a tag that disagrees with `Cargo.toml` fails the build.

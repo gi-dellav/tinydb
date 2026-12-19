@@ -100,6 +100,10 @@ async fn main() -> anyhow::Result<()> {
                 let raw = value(&mut args, "--query-timeout-ms")?;
                 o.query_timeout_ms = Some(num("--query-timeout-ms", &raw)?);
             }
+            "-V" | "--version" => {
+                println!("tinydb {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "-h" | "--help" => {
                 println!("{}", boot::usage());
                 return Ok(());
@@ -287,6 +291,7 @@ async fn main() -> anyhow::Result<()> {
     println!("  ready — listening on {local}");
     println!();
     kv("root", &paths.root.display().to_string());
+    kv("version", env!("CARGO_PKG_VERSION"));
     kv("bind", boot::bind_note(ip));
     kv(
         "config",

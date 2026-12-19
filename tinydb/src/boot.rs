@@ -7,7 +7,7 @@ use crate::config::DbConfig;
 
 /// `usage: tinydb ...` — printed for `--help` and on any bad flag.
 pub fn usage() -> &'static str {
-    "usage: tinydb [--config FILE] [--no-config] [--print-config] [--host IP] [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--reset-password USER:NEWPASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--max-result-bytes N] [--query-timeout-ms N]"
+    "usage: tinydb [--config FILE] [--no-config] [--print-config] [--host IP] [--port PORT] [--cert FILE] [--key FILE] [--regen-cert] [--bootstrap-admin USER:PASS] [--reset-password USER:NEWPASS] [--sync-full|--sync-normal] [--max-rows N] [--temp-store memory|file] [--cache-mb N] [--mmap-mb N] [--read-pool-size N] [--slow-ms N] [--max-conns N] [--max-line-bytes N] [--max-result-bytes N] [--query-timeout-ms N] [--version]"
 }
 
 /// Say plainly when the listener is reachable from other machines.

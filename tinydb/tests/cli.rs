@@ -174,6 +174,13 @@ fn help_and_bad_flags_are_answered_without_starting() {
     // `-h` is the same arm.
     assert!(run(&root, &["-h"]).0.success());
 
+    // The version printed is the one the workspace (and the release tag) has.
+    let (status, stdout, _) = run(&root, &["--version"]);
+    assert!(status.success());
+    let line = format!("tinydb {}", env!("CARGO_PKG_VERSION"));
+    assert!(stdout.trim_end().ends_with(&line), "{stdout}");
+    assert!(run(&root, &["-V"]).0.success());
+
     let (status, _, stderr) = run(&root, &["--bogus"]);
     assert!(!status.success());
     assert!(stderr.contains("unknown arg '--bogus'"), "{stderr}");

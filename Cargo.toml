@@ -4,6 +4,16 @@ members = ["tinydb", "tinydb-cli", "tinydb-client-lib", "tinydb-mcp", "tinydb-pr
 exclude = ["fuzz"]
 resolver = "2"
 
+# One version for the whole workspace: every crate says
+# `version.workspace = true`, so a release tag, the binaries and `--version`
+# cannot drift apart. Bump here, nowhere else.
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/gi-dellav/tinydb/"
+description = "Simple and reliable database, deployable anywhere"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

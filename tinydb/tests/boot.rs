@@ -70,4 +70,5 @@ fn every_override_reaches_the_config_and_none_is_required() {
     assert_eq!(cfg.read_timeout_ms, 10);
     assert_eq!(cfg.write_timeout_ms, 10);
     assert!(usage().starts_with("usage: tinydb "));
+    assert!(usage().contains("[--version]"));
 }

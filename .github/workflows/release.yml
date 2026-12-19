@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: tag matches the workspace version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # One version lives in `[workspace.package] version`: a tag that disagrees
+      # with it would publish binaries whose `--version` contradicts the tag.
+      - name: check tag
+        run: |
+          set -euo pipefail
+          ver=$(awk -F'"' '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)
+          test -n "$ver" || { echo "no version in [workspace.package]"; exit 1; }
+          test "$GITHUB_REF_NAME" = "v$ver" \
+            || { echo "tag $GITHUB_REF_NAME does not match v$ver"; exit 1; }
+
+  build:
+    name: ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # `macos-latest` is arm64; the x86_64 build cross-compiles, which
+          # `cc` supports for Apple targets (`-arch x86_64`), so the vendored
+          # SQLite is built for the right slice.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # SQLite is vendored (`bundled`); keyring's secret-service backend needs
+      # libdbus-1 (the macOS/Windows backends use the OS frameworks instead).
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
+
+      - name: build
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p tinydb -p tinydb-cli
+          # The released MCP server carries the HTTP transport, like the image.
+          cargo build --release --locked --target ${{ matrix.target }} -p tinydb-mcp --features http
+
+      # A binary that cannot start is worse than no binary: each one has to
+      # report its version before it is packaged.
+      - name: smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="target/${{ matrix.target }}/release"
+          for bin in tinydb tinydb-cli tinydb-mcp; do
+            if [[ "$RUNNER_OS" == "Windows" ]]; then exe="$dir/$bin.exe"; else exe="$dir/$bin"; fi
+            "$exe" --version
+          done
+
+      - name: package (unix)
+        if: runner.os != 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for bin in tinydb tinydb-cli tinydb-mcp; do
+            tar -czf "dist/${bin}-${GITHUB_REF_NAME}-${TARGET}.tar.gz" \
+              -C "target/${TARGET}/release" "$bin"
+          done
+
+      - name: package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}"
+          $target = "${{ matrix.target }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($bin in @('tinydb', 'tinydb-cli', 'tinydb-mcp')) {
+            Compress-Archive -Force `
+              -Path "target/$target/release/$bin.exe" `
+              -DestinationPath "dist/$bin-$tag-$target.zip"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: github release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # One checksum file for everything, computed where `sha256sum` exists.
+      - name: checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" \
+                 --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
