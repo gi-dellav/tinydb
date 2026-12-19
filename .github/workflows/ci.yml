@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --name tinydb -p 4777:4777 -p 8765:8765 \
-            -e TINYDB_BOOTSTRAP_ADMIN=admin:admin tinydb:ci
+            -e TINYDB_BOOTSTRAP_ADMIN=admin:admin1234 tinydb:ci
           for _ in $(seq 1 60); do
             [[ "$(docker inspect -f '{{.State.Health.Status}}' tinydb)" == healthy ]] && break
             [[ "$(docker inspect -f '{{.State.Running}}' tinydb)" == true ]] \
@@ -103,7 +103,7 @@ jobs:
                    "clientInfo":{"name":"ci","version":"0"}}}' | grep -qx 200
 
           curl -sS -X POST "http://$host:8765/mcp" \
-            -H 'authorization: Bearer admin:admin' \
+            -H 'authorization: Bearer admin:admin1234' \
             -H 'content-type: application/json' \
             -H 'accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
