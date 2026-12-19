@@ -6,10 +6,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tinydb_proto_lib::scram::{KdfParams, Verifier};
 use tinydb_proto_lib::{
-    OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
-    OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH, Request,
-    Response, decode_request, encode_response,
+    AuthChallenge, OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP,
+    OP_DB_LIST, OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_USER_ADD, OP_WRITE,
+    OP_WRITE_BATCH, Request, Response, decode_request, encode_response, scram,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -37,6 +38,9 @@ pub struct ServerState {
     pub admin: Arc<DbAdmin>,
     /// Failed-login backoff, shared by every connection.
     pub login_throttle: Arc<LoginThrottle>,
+    /// Per-install secret (`<root>/auth.key`) behind the fake salts that make
+    /// the login challenge useless for enumerating accounts.
+    pub auth_secret: Arc<[u8; 32]>,
 }
 
 /// Read one `\n`-terminated line, refusing to buffer more than `max` bytes.
@@ -85,10 +89,39 @@ pub async fn read_line_capped<R: AsyncBufRead + Unpin>(
     Ok(Some(s.trim_end_matches('\r').to_string()))
 }
 
+/// Half-finished login or password change: step 1 built it, step 2 has to
+/// answer it. Taken (never reused) by step 2, so a proof cannot be replayed and
+/// a failed attempt must fetch a fresh challenge.
+#[derive(Debug)]
+struct Pending {
+    username: String,
+    /// `None` when the account does not exist: step 2 then does the same
+    /// arithmetic and refuses, instead of refusing early and leaking the name.
+    verifier: Option<Verifier>,
+    role: Option<Role>,
+    client_nonce: Vec<u8>,
+    server_nonce: Vec<u8>,
+}
+
 #[derive(Debug, Default)]
 pub struct Session {
     pub username: Option<String>,
     pub role: Option<Role>,
+    pending: Option<Pending>,
+    /// RFC 9266 style channel binding: the TLS session's exporter, mixed into
+    /// every proof transcript on this connection. Empty only in tests, which
+    /// build a `Session` without a connection behind it.
+    channel_binding: Vec<u8>,
+}
+
+/// The connection's channel binding: keying material exported from the TLS
+/// session both sides already share. A relay sitting between two TLS
+/// connections sees two different values, so neither half of the exchange can
+/// be forwarded: the client's proof no longer verifies.
+fn channel_binding<D>(conn: &rustls::ConnectionCommon<D>) -> Vec<u8> {
+    conn.export_keying_material([0u8; scram::BINDING_LEN], scram::EXPORTER_LABEL, None)
+        .expect("the handshake is done, so a 32-byte exporter cannot fail")
+        .to_vec()
 }
 
 pub async fn serve(
@@ -188,11 +221,15 @@ async fn handle_connection(
         t = accept_within(acceptor, stream, handshake_ms) => t?,
         _ = shutdown.changed() => return Ok(()),
     };
+    let binding = channel_binding(tls.get_ref().1);
     let (reader, mut writer) = tokio::io::split(tls);
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let max_line = state.config.max_line_bytes;
-    let mut session = Session::default();
+    let mut session = Session {
+        channel_binding: binding,
+        ..Session::default()
+    };
     // Absolute deadline for the first login: a socket that never authenticates
     // must not keep its permit forever either. Authenticated sessions are not
     // timed out, so a logged-in client may idle.
@@ -237,6 +274,7 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
     match req.op.as_str() {
         OP_LOGIN => op_login(req, session, state).await,
         OP_PASSWD => op_passwd(req, session, state).await,
+        OP_USER_ADD => op_user_add(req, session, state).await,
         OP_READ => op_read(req, session, state).await,
         OP_WRITE => op_write(req, session, state).await,
         OP_WRITE_BATCH => op_write_batch(req, session, state).await,
@@ -269,144 +307,334 @@ async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> R
 fn known_ops() -> &'static str {
     #[cfg(feature = "backup")]
     {
-        "login|passwd|read|write|write_batch|stats|db_list|db_create|db_drop|\
+        "login|passwd|user_add|read|write|write_batch|stats|db_list|db_create|db_drop|\
          db_backup|db_backups|db_backup_delete|db_restore"
     }
     #[cfg(not(feature = "backup"))]
     {
-        "login|passwd|read|write|write_batch|stats|db_list|db_create|db_drop"
+        "login|passwd|user_add|read|write|write_batch|stats|db_list|db_create|db_drop"
     }
 }
 
-async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> Response {
-    let (Some(username), Some(password)) = (req.username, req.password) else {
-        return Response::err(req.id, "login requires username and password");
+/// Answer step 1: the salt, the cost and a fresh nonce the client must bind
+/// its proof to. Called with the name the *caller* may prove, never the target
+/// of a password change.
+async fn start_exchange(
+    id: u64,
+    user: &str,
+    client_nonce: Option<&str>,
+    session: &mut Session,
+    state: &ServerState,
+) -> Result<AuthChallenge, Response> {
+    let Some(client_nonce) = client_nonce.and_then(scram::unb64) else {
+        return Err(Response::err(id, "client_nonce is required to start"));
     };
-    // Throttle before the hash: a locked account must not cost an argon2 run.
-    if let Some(wait) = state.login_throttle.check(&username) {
-        return Response::err(
-            req.id,
-            format!(
-                "too many failed logins: retry in {}s",
-                wait.as_secs().max(1)
-            ),
-        );
+    if client_nonce.len() != scram::NONCE_LEN {
+        return Err(Response::err(
+            id,
+            format!("client_nonce must be {} bytes", scram::NONCE_LEN),
+        ));
     }
-    // Argon2 verify is expensive (~50-200ms): keep it off the async executor.
-    let users_db = state.paths.users_db.clone();
-    let id = req.id;
-    let name = username.clone();
-    let res = run_blocking("login", id, move || {
-        users::verify_login(&users_db, &username, &password)
-            .map(|role| (username, role))
-            .ok_or_else(|| anyhow::anyhow!("invalid credentials"))
+    let server_nonce = scram::random_nonce();
+    let (users_db, secret, name) = (
+        state.paths.users_db.clone(),
+        *state.auth_secret,
+        user.to_string(),
+    );
+    // sqlite is blocking: keep it off the async executor like the other ops.
+    let ch = run_blocking("auth", id, move || {
+        users::challenge(&users_db, &secret, &name)
     })
-    .await;
-    match &res {
-        // A crashed worker is not a wrong password: only a refused credential counts.
-        Ok(Err(_)) => state.login_throttle.failure(&name),
-        _ => state.login_throttle.success(&name),
-    }
-    resolve(id, res, |(username, role)| {
-        session.username = Some(username);
-        session.role = Some(role);
-        let mut r = Response::ok(id);
-        r.role = Some(role.as_str().to_string());
-        r
+    .await?;
+    session.pending = Some(Pending {
+        username: user.to_string(),
+        verifier: ch.verifier,
+        role: ch.role,
+        client_nonce,
+        server_nonce: server_nonce.clone(),
+    });
+    Ok(AuthChallenge {
+        scheme: scram::SCHEME.to_string(),
+        salt: scram::b64(&ch.salt),
+        m_kib: ch.params.m_kib,
+        t: ch.params.t,
+        p: ch.params.p,
+        server_nonce: scram::b64(&server_nonce),
     })
 }
 
-/// Shortest password the server stores, so a reset cannot leave a one-character
-/// secret behind. Defined by the protocol crate so `passwd`, `users add`,
-/// `--bootstrap-admin`, `--reset-password` and the CLI all enforce one rule.
-pub const MIN_PASSWORD_LEN: usize = tinydb_proto_lib::MIN_PASSWORD_LEN;
+/// Answer step 2: check the proof against the challenge, and give back the
+/// signature that authenticates *us* to the client. `None` covers a wrong
+/// password, an unknown account and an account with an unreadable record alike
+/// — all three do the same work and get the same answer.
+fn finish_exchange(
+    session: &mut Session,
+    user: &str,
+    proof: Option<&str>,
+    server_nonce: Option<&str>,
+) -> Option<([u8; 32], Pending)> {
+    let pending = session.pending.take().filter(|p| p.username == user)?;
+    let proof = scram::unb64(proof?)?;
+    // The client echoes our nonce: a proof from another exchange is refused
+    // even before the check, so it cannot be replayed against a re-ordered
+    // handshake.
+    if !scram::ct_eq(&scram::unb64(server_nonce?)?, &pending.server_nonce) {
+        return None;
+    }
+    let transcript = scram::transcript(
+        &pending.username,
+        &pending.client_nonce,
+        &pending.server_nonce,
+        &session.channel_binding,
+    );
+    let signature = match &pending.verifier {
+        Some(verifier) => verifier.verify(&proof, &transcript)?,
+        // No such account: run the same check against a stand-in record so the
+        // work done is the same, then refuse.
+        None => {
+            let stand_in = Verifier {
+                params: KdfParams::DEFAULT,
+                salt: vec![0u8; scram::SALT_LEN],
+                stored_key: [0u8; scram::KEY_LEN],
+                server_key: [0u8; scram::KEY_LEN],
+            };
+            let _ = stand_in.verify(&proof, &transcript);
+            return None;
+        }
+    };
+    Some((signature, pending))
+}
+
+fn too_many(wait: std::time::Duration) -> String {
+    format!(
+        "too many failed logins: retry in {}s",
+        wait.as_secs().max(1)
+    )
+}
+
+/// Two steps, neither of which carries the password:
+///
+/// 1. `username` + `client_nonce` -> `auth` (salt, Argon2id cost, server nonce);
+/// 2. `username` + `client_proof` + `server_nonce` -> `role` + `server_proof`.
+///
+/// The client derives from its password and sends `ClientKey XOR HMAC(...)`, so
+/// a server (or a log, or a `users.db` dump) never learns the password. Argon2
+/// runs on the client, which is why a throttled name is refused before the
+/// challenge: a locked account must not cost the honest client a derivation.
+async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> Response {
+    let Some(username) = req.username else {
+        return Response::err(req.id, "login requires username");
+    };
+    let id = req.id;
+    if let Some(wait) = state.login_throttle.check(&username) {
+        return Response::err(id, too_many(wait));
+    }
+
+    // Step 2: the proof arrives.
+    if req.client_proof.is_some() {
+        let done = finish_exchange(
+            session,
+            &username,
+            req.client_proof.as_deref(),
+            req.server_nonce.as_deref(),
+        );
+        let Some((signature, pending)) = done else {
+            state.login_throttle.failure(&username);
+            return Response::err(id, "invalid credentials");
+        };
+        state.login_throttle.success(&username);
+        let role = pending.role;
+        session.username = Some(pending.username);
+        session.role = role;
+        let mut r = Response::ok(id);
+        r.role = role.map(|r| r.as_str().to_string());
+        r.server_proof = Some(scram::b64(&signature));
+        return r;
+    }
+
+    // Step 1: hand out the challenge.
+    match start_exchange(id, &username, req.client_nonce.as_deref(), session, state).await {
+        Ok(auth) => {
+            let mut r = Response::ok(id);
+            r.auth = Some(auth);
+            r
+        }
+        Err(resp) => resp,
+    }
+}
 
 /// Change a password: the one op that lets a Standard account write to the
 /// Admin-only `#users` database.
 ///
-/// Two shapes, one op:
-/// - a Standard account changes **its own** and proves the current one
-///   (`password`), because `write` on `#users` is refused for it;
-/// - an Admin may set **anyone's** (including its own) without the old one: it
-///   can already rewrite `#users` directly, so demanding proof here would only
-///   add a way to lock itself out.
+/// Same challenge as a login, then the new record:
+/// - a Standard account changes **its own** and proves the current password
+///   (`client_nonce` -> challenge -> `client_proof`), because `write` on
+///   `#users` is refused for it;
+/// - an Admin may set **anyone's** (including its own) without proving
+///   anything: it can already rewrite `#users` directly, so demanding proof
+///   here would only add a way to lock itself out. An Admin that does send a
+///   nonce gets the exchange anyway.
+///
+/// The new password arrives as a finished `new_verifier`, derived on the
+/// client: the plaintext never reaches the server, which therefore cannot
+/// enforce the length rule here (the CLI and `users add` do).
 ///
 /// Deliberately bypasses `check_access`: that Admin-only gate on `#users` is
 /// exactly what blocks self-service.
-async fn op_passwd(req: Request, session: &Session, state: &ServerState) -> Response {
+async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> Response {
     let (caller, role) = match (&session.username, session.role) {
         (Some(username), Some(role)) => (username.clone(), role),
         _ => return Response::err(req.id, "not authenticated: call login first"),
     };
-    let Some(new_password) = req.new_password else {
-        return Response::err(req.id, "passwd requires new_password");
-    };
-    if let Err(e) = users::check_password(&new_password) {
-        return Response::err(req.id, format!("{e:#}"));
-    }
+    let id = req.id;
     let target = req.username.clone().unwrap_or_else(|| caller.clone());
     let must_prove = !role.is_admin();
     if must_prove && target != caller {
         return Response::err(
-            req.id,
+            id,
             "forbidden: only Admin can change another user's password",
         );
     }
-    if must_prove && req.password.is_none() {
-        return Response::err(req.id, "passwd requires password (the current one)");
-    }
-    // Re-typing the current password is a login attempt: same throttle, checked
-    // before the hash so a locked-out name costs nothing.
-    if must_prove && let Some(wait) = state.login_throttle.check(&caller) {
-        return Response::err(
-            req.id,
-            format!(
-                "too many failed logins: retry in {}s",
-                wait.as_secs().max(1)
-            ),
-        );
+    // A login attempt on the caller either way: same throttle as `login`.
+    let proving = must_prove || req.client_nonce.is_some() || req.client_proof.is_some();
+    if proving && let Some(wait) = state.login_throttle.check(&caller) {
+        return Response::err(id, too_many(wait));
     }
 
-    let id = req.id;
-    let (users_db, current) = (state.paths.users_db.clone(), req.password.clone());
-    let user = caller.clone();
-    // Verify the old password and hash the new one in ONE blocking hop: argon2
-    // costs 50-200ms each, and the executor must not carry that.
-    let prepared = run_blocking("passwd", id, move || -> anyhow::Result<Option<String>> {
-        if must_prove
-            && users::verify_login(&users_db, &user, &current.unwrap_or_default()).is_none()
+    // Step 1: nothing to write yet, ask for the proof.
+    let Some(new_verifier) = req.new_verifier else {
+        return match start_exchange(id, &caller, req.client_nonce.as_deref(), session, state).await
         {
-            return Ok(None);
-        }
-        Ok(Some(users::hash_password(&new_password)?))
-    })
-    .await;
-    let hash = match prepared {
-        Ok(Ok(Some(hash))) => {
-            state.login_throttle.success(&caller);
-            hash
-        }
-        Ok(Ok(None)) => {
-            state.login_throttle.failure(&caller);
-            return Response::err(id, "invalid credentials");
-        }
-        Ok(Err(e)) => return Response::err(id, format!("{e:#}")),
-        Err(resp) => return resp,
+            Ok(auth) => {
+                let mut r = Response::ok(id);
+                r.auth = Some(auth);
+                r
+            }
+            Err(resp) => resp,
+        };
     };
 
-    // The hash is computed above, so this write carries no plaintext and needs
-    // no SQL helper: `#users` only ever sees a PHC string.
+    if let Err(resp) = check_new_verifier(id, &new_verifier) {
+        return resp;
+    }
+    let mut signature = None;
+    if proving {
+        if req.client_proof.is_none() {
+            return Response::err(
+                id,
+                "passwd requires proof of the current password: start with client_nonce",
+            );
+        }
+        let done = finish_exchange(
+            session,
+            &caller,
+            req.client_proof.as_deref(),
+            req.server_nonce.as_deref(),
+        );
+        match done {
+            // The role in the re-proved record must still be the one this
+            // session holds: a promotion mid-connection does not carry over.
+            Some((sig, pending)) if pending.role.map(|r| r.is_admin()) == Some(role.is_admin()) => {
+                state.login_throttle.success(&caller);
+                signature = Some(sig);
+            }
+            _ => {
+                state.login_throttle.failure(&caller);
+                return Response::err(id, "invalid credentials");
+            }
+        }
+    }
+
+    // The write carries a verifier, never a password: `#users` only ever
+    // sees one.
     match state
         .writes
         .submit(
             "#users",
             "UPDATE users SET password_hash = ?1 WHERE username = ?2".to_string(),
-            vec![serde_json::json!(hash), serde_json::json!(target)],
+            vec![serde_json::json!(new_verifier), serde_json::json!(target)],
         )
         .await
     {
-        Ok(w) if w.rows_affected == 1 => Response::ok(id),
+        Ok(w) if w.rows_affected == 1 => {
+            let mut r = Response::ok(id);
+            // Same signature as a login: the caller proved itself, so it gets
+            // the proof that the peer holds the verifier back.
+            r.server_proof = signature.map(|s| scram::b64(&s));
+            r
+        }
         Ok(_) => Response::err(id, format!("no such user '{target}'")),
+        Err(e) => Response::err(id, format!("{e:#}")),
+    }
+}
+
+/// A verifier a client derived, checked before it becomes someone's stored
+/// record: it must parse, and its Argon2id cost must be one that makes a leaked
+/// `users.db` expensive to grind. Both paths that take one (`passwd`,
+/// `user_add`) come through here, so neither can store a weak record.
+fn check_new_verifier(id: u64, text: &str) -> Result<Verifier, Response> {
+    let parsed =
+        Verifier::parse(text).map_err(|e| Response::err(id, format!("new_verifier: {e}")))?;
+    if !parsed.params.is_within_bounds() {
+        return Err(Response::err(
+            id,
+            format!(
+                "new_verifier: argon2id cost outside the accepted range (m {}-{}, t {}-{}, p {}-{})",
+                KdfParams::MIN.m_kib,
+                KdfParams::MAX.m_kib,
+                KdfParams::MIN.t,
+                KdfParams::MAX.t,
+                KdfParams::MIN.p,
+                KdfParams::MAX.p
+            ),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Add an account. Admin-only, and the only way to create one over the
+/// protocol: the client derives the verifier from the password, so — unlike
+/// the raw `INSERT ... hash_password(?2)` this replaces — no password ever
+/// reaches the server, not even from a trusted Admin.
+async fn op_user_add(req: Request, session: &Session, state: &ServerState) -> Response {
+    let id = req.id;
+    if let Err(resp) = require_admin(&req, session) {
+        return resp;
+    }
+    let Some(username) = req.username else {
+        return Response::err(id, "user_add requires username");
+    };
+    let Some(role) = req.role.as_deref().and_then(Role::parse) else {
+        return Response::err(id, "user_add requires role Standard or Admin");
+    };
+    let Some(verifier) = req.new_verifier else {
+        return Response::err(
+            id,
+            "user_add requires new_verifier (derived from the password)",
+        );
+    };
+    if let Err(resp) = check_new_verifier(id, &verifier) {
+        return resp;
+    }
+    match state
+        .writes
+        .submit(
+            "#users",
+            "INSERT INTO users(username, password_hash, role) VALUES(?1, ?2, ?3)".to_string(),
+            vec![
+                serde_json::json!(username),
+                serde_json::json!(verifier),
+                serde_json::json!(role.as_str()),
+            ],
+        )
+        .await
+    {
+        Ok(_) => Response::ok(id),
+        // The username is the primary key: say which name collided rather
+        // than surfacing SQLite's wording.
+        Err(e) if format!("{e:#}").contains("UNIQUE") => {
+            Response::err(id, format!("user '{username}' already exists"))
+        }
         Err(e) => Response::err(id, format!("{e:#}")),
     }
 }

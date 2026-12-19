@@ -549,23 +549,70 @@ async fn a_database_that_cannot_be_initialised_is_reported_and_removed() {
         .connect(name, tcp)
         .await
         .expect("TLS handshake");
+    // The channel binding both sides export from this session.
+    let binding = tls
+        .get_ref()
+        .1
+        .export_keying_material([0u8; 32], tinydb_proto_lib::scram::EXPORTER_LABEL, None)
+        .unwrap();
     let (reader, mut writer) = tokio::io::split(tls);
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
 
-    let mut login = Request::new("login");
-    login.id = 1;
-    login.username = Some("root".to_string());
-    login.password = Some("password".to_string());
-    writer
-        .write_all(encode_request(&login).unwrap().as_bytes())
-        .await
-        .unwrap();
-    reader.read_line(&mut line).await.unwrap();
-    assert!(decode_response(line.trim_end()).unwrap().ok);
+    // Two steps: fetch the challenge, answer it with a proof. No password.
+    use tinydb_proto_lib::scram::{self, KdfParams, Prover};
+    async fn ask(
+        writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+        reader: &mut BufReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
+        req: &Request,
+    ) -> Response {
+        writer
+            .write_all(encode_request(req).unwrap().as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        decode_response(line.trim_end()).unwrap()
+    }
+    let client_nonce = scram::random_nonce();
+    let mut start = Request::new("login");
+    start.id = 1;
+    start.username = Some("root".to_string());
+    start.client_nonce = Some(scram::b64(&client_nonce));
+    let challenge = ask(&mut writer, &mut reader, &start).await.auth.unwrap();
+
+    let prover = Prover::new(
+        "password",
+        &scram::unb64(&challenge.salt).unwrap(),
+        KdfParams {
+            m_kib: challenge.m_kib,
+            t: challenge.t,
+            p: challenge.p,
+        },
+    )
+    .unwrap();
+    let server_nonce = scram::unb64(&challenge.server_nonce).unwrap();
+    let proof = prover.prove(&scram::transcript(
+        "root",
+        &client_nonce,
+        &server_nonce,
+        &binding,
+    ));
+    let mut prove = Request::new("login");
+    prove.id = 2;
+    prove.username = Some("root".to_string());
+    prove.client_proof = Some(scram::b64(&proof.client_proof));
+    prove.server_nonce = Some(challenge.server_nonce.clone());
+    let logged_in = ask(&mut writer, &mut reader, &prove).await;
+    assert!(logged_in.ok, "{logged_in:?}");
+    assert_eq!(
+        logged_in.server_proof.as_deref(),
+        Some(scram::b64(&proof.server_signature).as_str()),
+        "the client authenticates the server"
+    );
 
     let mut create = Request::new("db_create");
-    create.id = 2;
+    create.id = 3;
     create.db = Some("shop".to_string());
     writer
         .write_all(encode_request(&create).unwrap().as_bytes())

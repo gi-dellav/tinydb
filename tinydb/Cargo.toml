@@ -10,7 +10,6 @@ backup = ["rusqlite/backup"]
 
 [dependencies]
 anyhow = "1.0.104"
-argon2 = "0.6.0"
 base64 = "0.23.1"
 dirs = "7.0.0"
 rand = "0.10.3"
@@ -18,7 +17,7 @@ rcgen = "0.14.10"
 # `bundled` vendors SQLite and builds it with `cc`: no system `sqlite3`/`sqlite3.lib`
 # to find, so the same build works on Linux, macOS and MSVC.
 rusqlite = { version = "0.40.2", features = ["bundled", "functions", "hooks"] }
-rustls = "0.23.45"
+rustls = { version = "0.23.45", features = ["prefer-post-quantum"] }
 rustls-pemfile = "2.2.0"
 rustls-pki-types = "1.15.1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -28,3 +27,10 @@ tinydb-proto-lib = { path = "../tinydb-proto-lib" }
 tokio = { version = "1.53.2", features = ["full"] }
 tokio-rustls = "0.26.6"
 toml = "1.2.3"
+
+[dev-dependencies]
+# The end-to-end tests drive the real client library against the real server,
+# so the two halves of the login exchange are checked against each other (not
+# against a test double). `store` pulls in the OS keyring, which the server
+# has no use for.
+tinydb-client-lib = { path = "../tinydb-client-lib", default-features = false }

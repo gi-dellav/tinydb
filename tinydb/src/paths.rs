@@ -10,6 +10,9 @@ pub struct TinyPaths {
     pub certs_dir: PathBuf,
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
+    /// `<root>/auth.key`: the server secret that makes a fake login salt
+    /// unpredictable, so the challenge cannot be used to list accounts.
+    pub auth_key: PathBuf,
     /// `<root>/backups/<db>/<id>.db` — only when the `backup` feature is on.
     #[cfg(feature = "backup")]
     pub backups_dir: PathBuf,
@@ -43,6 +46,7 @@ impl TinyPaths {
             certs_dir,
             cert_file,
             key_file,
+            auth_key: root.join("auth.key"),
             #[cfg(feature = "backup")]
             backups_dir: root.join("backups"),
         }
@@ -65,6 +69,9 @@ impl TinyPaths {
         // The private key is the server identity: only its owner may read it.
         if self.key_file.exists() {
             restrict(&self.key_file, 0o600)?;
+        }
+        if self.auth_key.exists() {
+            restrict(&self.auth_key, 0o600)?;
         }
         Ok(())
     }

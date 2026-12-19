@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tinydb_client_lib::Client;
 use tinydb_client_lib::pinned::{self, PinnedCert};
 use tinydb_client_lib::store::{DEFAULT_PORT, Profile, Store};
-use tinydb_proto_lib::{OP_PASSWD, OP_READ, OP_WRITE, Request, Response};
+use tinydb_proto_lib::{OP_READ, OP_WRITE, Response};
 
 /// tinydb command-line client.
 ///
@@ -830,47 +830,31 @@ where
                 let new_pw = a.new_password.unwrap_or_else(|| {
                     prompt_password(&format!("new password for {}: ", a.username))
                 });
-                // The server refuses a short password too (via `hash_password`);
-                // checking here just says so before connecting.
-                if new_pw.chars().count() < tinydb_proto_lib::MIN_PASSWORD_LEN {
-                    anyhow::bail!(
-                        "password must be at least {} characters",
-                        tinydb_proto_lib::MIN_PASSWORD_LEN
-                    );
-                }
-                // Bound params: usernames/passwords never reach SQL text.
-                let resp = client
-                    .query(
-                        OP_WRITE,
-                        "#users",
-                        "INSERT INTO users(username, password_hash, role) \
-                         VALUES(?1, hash_password(?2), ?3)",
-                        &[json!(a.username), json!(new_pw), json!(a.role)],
-                    )
-                    .await?;
-                print_write(&resp, as_json, out)?;
-                if !as_json {
+                // The password becomes a verifier here: the server never sees
+                // one, not even from an Admin. It also refuses a short one, so
+                // this check just says so before connecting.
+                let resp = client.user_add(&a.username, &a.role, &new_pw).await?;
+                if as_json {
+                    writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+                } else {
                     writeln!(out, "user '{}' created with role {}", a.username, a.role)?;
                 }
             }
             UsersCommand::Passwd(p) => {
-                let mut req = Request::new(OP_PASSWD);
-                if let Some(username) = p.username {
-                    req.username = Some(username);
-                }
+                let new_password = p
+                    .new_password
+                    .unwrap_or_else(|| prompt_password("new password: "));
                 // The login password proves a self-service change to the
-                // server; an Admin reset ignores it, so sending it is never
-                // wrong. Nothing is prompted for that the client already has.
-                req.password = Some(password.to_string());
-                req.new_password = Some(
-                    p.new_password
-                        .unwrap_or_else(|| prompt_password("new password: ")),
-                );
-                let who = req
+                // server; an Admin reset ignores it, so sending the proof is
+                // never wrong. Neither password crosses the wire: the old one
+                // is proved, the new one goes as a verifier.
+                let resp = client
+                    .passwd(p.username.as_deref(), Some(password), &new_password)
+                    .await?;
+                let who = p
                     .username
                     .clone()
                     .unwrap_or_else(|| "your account".to_string());
-                let resp = client.send(req).await?;
                 if as_json {
                     writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
                 } else {
@@ -1281,13 +1265,17 @@ mod tests {
     // Command execution against a scripted in-memory tinydb.
     // -----------------------------------------------------------------------
 
-    use tinydb_proto_lib::{Request, decode_request, encode_response};
+    use tinydb_proto_lib::testing::FakeAccount;
+    use tinydb_proto_lib::{
+        OP_LOGIN, OP_PASSWD, OP_USER_ADD, Request, decode_request, encode_response,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     type Seen = std::sync::Arc<std::sync::Mutex<Vec<Request>>>;
 
-    /// A scripted tinydb over an in-memory pipe: it answers requests with the
-    /// queued replies in order and records every request it saw.
+    /// A scripted tinydb over an in-memory pipe: the login is answered for
+    /// real (as `SELF_PW`'s account), every other request with the queued
+    /// replies in order, and every request it saw is recorded.
     fn script(replies: Vec<Response>) -> (Client<tokio::io::DuplexStream>, Seen) {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let (mut rd, mut wr) = tokio::io::split(server_side);
@@ -1296,10 +1284,13 @@ mod tests {
         tokio::spawn(async move {
             let mut lines = BufReader::new(&mut rd);
             let mut pending = replies.into_iter();
+            let mut account = FakeAccount::new(SELF_PW).with_role("Admin");
+            let mut logged_in = false;
             loop {
-                // Stop once every scripted reply is spent, so the task ends
-                // instead of blocking on a client that holds the pipe open.
-                if pending.len() == 0 {
+                // Stop once the script is spent and the login is done, so the
+                // task ends instead of blocking on a client that holds the pipe
+                // open.
+                if logged_in && pending.len() == 0 {
                     break;
                 }
                 let mut line = String::new();
@@ -1307,7 +1298,21 @@ mod tests {
                     break;
                 }
                 let req = decode_request(line.trim_end()).unwrap();
-                let Some(mut reply) = pending.next() else {
+                // A login is never scripted: the fake account answers it whole.
+                // A password change is: its final step takes the queued reply.
+                let reply = match req.op.as_str() {
+                    OP_LOGIN => {
+                        // The proof is the second step: the login is done there.
+                        logged_in = req.client_proof.is_some();
+                        account.answer(&req, Response::ok(0))
+                    }
+                    OP_PASSWD if req.client_proof.is_some() => {
+                        pending.next().and_then(|r| account.answer(&req, r))
+                    }
+                    OP_PASSWD => account.answer(&req, Response::ok(0)),
+                    _ => pending.next(),
+                };
+                let Some(mut reply) = reply else {
                     break;
                 };
                 reply.id = req.id;
@@ -1333,10 +1338,19 @@ mod tests {
     ) -> (anyhow::Result<()>, String, Vec<Request>) {
         let (mut client, seen) = script(replies);
         let mut out = Vec::new();
-        let result = execute(&mut client, command, as_json, SELF_PW, &mut out).await;
+        // The CLI logs in before it runs a command, and `passwd` proves the
+        // caller's password, so the scripted server sees that login.
+        let result = match client.login("alice", SELF_PW).await {
+            Ok(_) => execute(&mut client, command, as_json, SELF_PW, &mut out).await,
+            Err(e) => Err(e.into()),
+        };
         // Every answered request was recorded before its reply was written, so
-        // no waiting is needed here.
-        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        // no waiting is needed here. The login exchange is not what a command
+        // test is about, so it is dropped and the indexes stay on the command.
+        let seen: Vec<Request> = std::mem::take(&mut *seen.lock().unwrap())
+            .into_iter()
+            .filter(|r| r.op != OP_LOGIN)
+            .collect();
         (result, String::from_utf8(out).unwrap(), seen)
     }
 
@@ -1700,10 +1714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn users_add_binds_the_credentials() {
-        let mut ok = Response::ok(0);
-        ok.rows_affected = Some(1);
-        ok.last_insert_rowid = Some(2);
+    async fn users_add_sends_a_verifier_never_the_password() {
         let command = Command::Users(UsersArgs {
             command: UsersCommand::Add(AddUserArgs {
                 username: "bob".into(),
@@ -1711,26 +1722,23 @@ mod tests {
                 new_password: Some("s3cret-pw".into()),
             }),
         });
-        let (result, out, seen) = run(command, false, vec![ok]).await;
+        let (result, out, seen) = run(command, false, vec![Response::ok(0)]).await;
         result.unwrap();
-        assert_eq!(
-            out,
-            "OK (rows_affected=1, last_insert_rowid=2)\nuser 'bob' created with role Admin\n"
-        );
-        assert_eq!(seen[0].op, OP_WRITE);
-        assert_eq!(seen[0].db.as_deref(), Some("#users"));
+        assert_eq!(out, "user 'bob' created with role Admin\n");
+        assert_eq!(seen[0].op, OP_USER_ADD);
+        assert_eq!(seen[0].username.as_deref(), Some("bob"));
+        assert_eq!(seen[0].role.as_deref(), Some("Admin"));
+        let verifier = seen[0].new_verifier.as_deref().expect("a verifier");
         assert!(
-            seen[0]
-                .sql
-                .as_deref()
+            tinydb_proto_lib::scram::Verifier::parse(verifier)
                 .unwrap()
-                .contains("hash_password(?2)")
+                .matches("s3cret-pw")
         );
-        assert_eq!(
-            seen[0].params.clone().unwrap(),
-            vec![json!("bob"), json!("s3cret-pw"), json!("Admin")],
-            "no value reaches the SQL text"
-        );
+        // The password is in no field of the frame, and there is no SQL text
+        // that could carry it into a `hash_password()` call.
+        let frame = tinydb_proto_lib::encode_request(&seen[0]).unwrap();
+        assert!(!frame.contains("s3cret-pw"), "{frame}");
+        assert!(seen[0].sql.is_none());
     }
 
     #[tokio::test]
@@ -1777,7 +1785,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn users_passwd_sends_the_current_and_the_new_password() {
+    async fn users_passwd_proves_the_current_password_and_sends_a_verifier() {
         let command = Command::Users(UsersArgs {
             command: UsersCommand::Passwd(PasswdArgs {
                 username: None,
@@ -1787,14 +1795,40 @@ mod tests {
         let (result, out, seen) = run(command, false, vec![Response::ok(0)]).await;
         result.unwrap();
         assert_eq!(out, "password changed for your account\n");
+        assert_eq!(seen.len(), 2, "a challenge, then the proof");
         assert_eq!(seen[0].op, OP_PASSWD);
         assert!(
             seen[0].username.is_none(),
             "no target means the caller's own account"
         );
-        assert_eq!(seen[0].password.as_deref(), Some(SELF_PW));
-        assert_eq!(seen[0].new_password.as_deref(), Some("n3w-password"));
-        assert!(seen[0].sql.is_none(), "passwd carries no SQL text");
+        assert!(
+            seen[0].client_nonce.is_some(),
+            "step 1 asks for a challenge"
+        );
+        assert!(seen[1].client_proof.is_some(), "step 2 proves the old one");
+        assert!(seen[1].server_nonce.is_some());
+        let verifier = seen[1]
+            .new_verifier
+            .as_deref()
+            .expect("the new password goes as a verifier, not as text");
+        assert!(
+            tinydb_proto_lib::scram::Verifier::parse(verifier)
+                .unwrap()
+                .matches("n3w-password"),
+            "the verifier really is the new password's"
+        );
+        for req in &seen {
+            let frame = serde_json::to_string(req).unwrap();
+            assert!(
+                !frame.contains(SELF_PW),
+                "old password on the wire: {frame}"
+            );
+            assert!(
+                !frame.contains("n3w-password"),
+                "new password on the wire: {frame}"
+            );
+        }
+        assert!(seen[1].sql.is_none(), "passwd carries no SQL text");
     }
 
     #[tokio::test]

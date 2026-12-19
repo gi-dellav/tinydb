@@ -953,6 +953,7 @@ mod tests {
     use rmcp::{RoleClient, ServiceExt};
     use serde_json::json;
     use tinydb_client_lib::Client as RawClient;
+    use tinydb_proto_lib::testing::FakeAccount;
     use tinydb_proto_lib::{BackupInfo, OP_LOGIN, decode_request, encode_response};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1042,6 +1043,9 @@ mod tests {
     /// task, so a test can inspect them without the task having to finish.
     type Seen = Arc<std::sync::Mutex<Vec<Request>>>;
 
+    /// The passwords the scripted server accepts.
+    const PASSWORDS: &[&str] = &["pw", "s3cret"];
+
     fn script(replies: Vec<Response>) -> (RawClient<tokio::io::DuplexStream>, Seen) {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let (mut rd, mut wr) = tokio::io::split(server_side);
@@ -1051,6 +1055,7 @@ mod tests {
             let mut lines = BufReader::new(&mut rd);
             let mut pending = replies.into_iter();
             let mut logged_in = false;
+            let mut account = FakeAccount::with_passwords(PASSWORDS).with_role("Admin");
             loop {
                 // Stop once every scripted reply is spent, so awaiting this
                 // task terminates instead of blocking on a client that is
@@ -1064,10 +1069,12 @@ mod tests {
                 }
                 let req = decode_request(line.trim_end()).unwrap();
                 let mut reply = if req.op == OP_LOGIN {
-                    logged_in = true;
-                    let mut ok = Response::ok(req.id);
-                    ok.role = Some("Admin".into());
-                    ok
+                    // The proof is the second step: that is the login.
+                    logged_in = req.client_proof.is_some();
+                    match account.answer(&req, Response::ok(req.id)) {
+                        Some(r) => r,
+                        None => break,
+                    }
                 } else {
                     match pending.next() {
                         Some(r) => r,
@@ -1859,6 +1866,12 @@ mod tests {
         assert!(!failed(&second), "{}", text(&second));
 
         let seen = harness.tinydb_saw().await;
-        assert_eq!(seen.iter().filter(|r| r.op == OP_LOGIN).count(), 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.op == OP_LOGIN && r.client_proof.is_some())
+                .count(),
+            1,
+            "one login exchange"
+        );
     }
 }

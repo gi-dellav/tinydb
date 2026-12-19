@@ -1,7 +1,4 @@
-use argon2::{
-    Argon2,
-    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
-};
+use tinydb_proto_lib::scram::{self, KdfParams, Verifier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -90,41 +87,87 @@ pub fn check_password(password: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The stored record for a password: a `scram` verifier (salt, Argon2id cost,
+/// StoredKey, ServerKey). Never the password, and nothing that lets the server
+/// impersonate the account without guessing.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     check_password(password)?;
-    let argon2 = Argon2::default();
-    let hash = argon2
-        .hash_password(password.as_bytes())
-        .map_err(|e| anyhow::anyhow!("hash password: {e}"))?;
-    Ok(hash.to_string())
+    scram::new_verifier(password).map_err(|e| anyhow::anyhow!("hash password: {e}"))
 }
 
-pub fn verify_password(password: &str, hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
+/// Check a password against a stored record (offline paths only: the network
+/// login proves the password instead — see `server::op_login`).
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    Verifier::parse(stored).is_ok_and(|v| v.matches(password))
 }
 
-/// Verify a username/password against users.db.
-/// Returns the role on success.
-pub fn verify_login(users_db: &std::path::Path, username: &str, password: &str) -> Option<Role> {
+/// The verifier and role for `username`, or `None` when there is no such
+/// account (or its record is unreadable: a corrupt row must not authenticate).
+pub fn lookup(users_db: &std::path::Path, username: &str) -> Option<(Verifier, Role)> {
     let conn =
         rusqlite::Connection::open_with_flags(users_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    let (hash, role): (String, String) = conn
+    let (stored, role): (String, String) = conn
         .query_row(
             "SELECT password_hash, role FROM users WHERE username = ?1",
             rusqlite::params![username],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()?;
-    if !verify_password(password, &hash) {
-        return None;
+    Some((Verifier::parse(&stored).ok()?, Role::parse(&role)?))
+}
+
+/// What the server answers to step 1 of a login. For an account that does not
+/// exist it still answers with a salt — `scram::fake_salt` of the server secret
+/// — so the reply cannot be told apart from a real one and the exchange cannot
+/// be used to list accounts.
+pub fn challenge(users_db: &std::path::Path, secret: &[u8; 32], username: &str) -> Challenge {
+    match lookup(users_db, username) {
+        Some((verifier, role)) => Challenge {
+            salt: verifier.salt.clone(),
+            params: verifier.params,
+            verifier: Some(verifier),
+            role: Some(role),
+        },
+        None => Challenge {
+            salt: scram::fake_salt(secret, username),
+            params: KdfParams::DEFAULT,
+            verifier: None,
+            role: None,
+        },
     }
-    Role::parse(&role)
+}
+
+pub struct Challenge {
+    pub salt: Vec<u8>,
+    pub params: KdfParams,
+    /// `None` when the username is unknown: step 2 then fails like a wrong
+    /// password, after the same work.
+    pub verifier: Option<Verifier>,
+    pub role: Option<Role>,
+}
+
+/// Verify a username/password against users.db, the direct way. Used offline
+/// and by tests; the wire protocol proves the password instead.
+pub fn verify_login(users_db: &std::path::Path, username: &str, password: &str) -> Option<Role> {
+    let (verifier, role) = lookup(users_db, username)?;
+    verifier.matches(password).then_some(role)
+}
+
+/// The server's per-install secret for [`challenge`]'s fake salts: 32 random
+/// bytes in `<root>/auth.key` (0600), created on first boot. Stable across
+/// restarts — a salt that moved would be an account oracle — and never
+/// derivable from anything public.
+pub fn load_or_create_secret(path: &std::path::Path) -> anyhow::Result<[u8; 32]> {
+    if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(secret) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            return Ok(secret);
+        }
+        anyhow::bail!("{} must hold 32 bytes", path.display());
+    }
+    let secret: [u8; 32] = scram::random_bytes(32).try_into().expect("32 bytes");
+    crate::tls::write_private(path, &secret)?;
+    Ok(secret)
 }
 
 /// Number of users in users.db (for bootstrap check).
@@ -210,6 +253,66 @@ mod tests {
             Some(Role::Standard),
             "the role survives a reset"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unknown_account_still_gets_a_challenge() {
+        let path = temp_db("challenge");
+        let config = DbConfig::default();
+        create_user_direct(&path, &config, "bob", "first-password", Role::Standard).unwrap();
+        let secret = [3u8; 32];
+
+        // A real account: its own salt, its verifier, its role.
+        let known = challenge(&path, &secret, "bob");
+        assert_eq!(known.role, Some(Role::Standard));
+        assert!(known.verifier.is_some());
+        assert!(known.params.is_within_bounds());
+
+        // An unknown one: a salt all the same, and the same answer twice, so
+        // counting accounts from the salt is not possible.
+        let ghost = challenge(&path, &secret, "ghost");
+        assert!(ghost.verifier.is_none() && ghost.role.is_none());
+        assert_eq!(ghost.salt, challenge(&path, &secret, "ghost").salt);
+        assert_eq!(ghost.salt.len(), tinydb_proto_lib::scram::SALT_LEN);
+        assert_ne!(ghost.salt, known.salt);
+        assert_eq!(ghost.params, tinydb_proto_lib::scram::KdfParams::DEFAULT);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_corrupt_record_never_authenticates() {
+        let path = temp_db("corrupt");
+        let config = DbConfig::default();
+        create_user_direct(&path, &config, "bob", "first-password", Role::Admin).unwrap();
+        {
+            let conn = open_users_db(&path, &config).unwrap();
+            conn.execute(
+                "UPDATE users SET password_hash = 'garbage' WHERE username = 'bob'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(verify_login(&path, "bob", "first-password").is_none());
+        let ch = challenge(&path, &[0u8; 32], "bob");
+        assert!(ch.verifier.is_none(), "an unreadable record is no record");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_auth_secret_is_created_once_and_reused() {
+        let path = temp_db("secret");
+        let first = load_or_create_secret(&path).unwrap();
+        let second = load_or_create_secret(&path).unwrap();
+        assert_eq!(first, second, "a salt oracle would be a moving secret");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the secret is owner-only");
+        }
         let _ = std::fs::remove_file(&path);
     }
 

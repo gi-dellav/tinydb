@@ -11,7 +11,6 @@ use tokio::sync::oneshot;
 use crate::config::DbConfig;
 use crate::paths::TinyPaths;
 use crate::stats::Stats;
-use crate::users;
 
 /// Result of a successful read.
 #[derive(Debug)]
@@ -91,22 +90,6 @@ pub fn arm_deadline(conn: &rusqlite::Connection, timeout_ms: u64) -> Deadline<'_
         );
     }
     Deadline { conn }
-}
-
-/// Register `hash_password(text)` scalar function used for user management
-/// via `#users` (so passwords never hit disk in plaintext).
-pub fn register_hash_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function(
-        "hash_password",
-        1,
-        rusqlite::functions::FunctionFlags::SQLITE_UTF8
-            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx: &rusqlite::functions::Context| {
-            let pw: String = ctx.get(0)?;
-            users::hash_password(&pw)
-                .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))
-        },
-    )
 }
 
 /// Reject empty SQL and multi-statement payloads (each call = one statement).
@@ -813,9 +796,6 @@ fn open_writer_conn(
     let conn = rusqlite::Connection::open(&db_path)
         .with_context(|| format!("open {}", db_path.display()))?;
     config.apply(&conn).context("apply pragmas")?;
-    if db == "#users" {
-        register_hash_fn(&conn)?;
-    }
     Ok(conn)
 }
 

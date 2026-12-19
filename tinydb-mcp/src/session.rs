@@ -261,6 +261,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+    use tinydb_proto_lib::testing::FakeAccount;
     use tinydb_proto_lib::{OP_LOGIN, OP_STATS, OP_WRITE, decode_request, encode_response};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -280,6 +281,10 @@ mod tests {
             max_sessions: 4,
         }
     }
+
+    /// The passwords the scripted server accepts. One per connection is all a
+    /// test uses; the rotation test names the second one.
+    const PASSWORDS: &[&str] = &["pw", "rotated"];
 
     /// A scripted in-memory tinydb server: it answers `login` with `role`, then
     /// each entry of `replies` in order, recording every request it saw.
@@ -311,6 +316,7 @@ mod tests {
             let mut out = Vec::new();
             let mut pending = replies.into_iter();
             let mut logged_in = false;
+            let mut account = FakeAccount::with_passwords(PASSWORDS).with_role(&role);
             loop {
                 // Stop once every scripted reply is spent, so awaiting this
                 // task terminates instead of blocking on a client that is
@@ -324,10 +330,12 @@ mod tests {
                 }
                 let req = decode_request(line.trim_end()).unwrap();
                 let mut reply = if req.op == OP_LOGIN {
-                    logged_in = true;
-                    let mut ok = Response::ok(req.id);
-                    ok.role = Some(role.clone());
-                    ok
+                    // The proof is the second step: that is the login.
+                    logged_in = req.client_proof.is_some();
+                    match account.answer(&req, Response::ok(req.id)) {
+                        Some(r) => r,
+                        None => break,
+                    }
                 } else {
                     match pending.next() {
                         Some(r) => r,
@@ -374,7 +382,13 @@ mod tests {
         assert_eq!(backend.connect_count(), 1, "one connection for both calls");
         assert_eq!(backend.role(&id).as_deref(), Some("Admin"));
         let seen = seen.await.unwrap();
-        assert_eq!(seen.iter().filter(|r| r.op == OP_LOGIN).count(), 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.op == OP_LOGIN && r.client_proof.is_some())
+                .count(),
+            1,
+            "one login exchange"
+        );
         assert_eq!(seen.iter().filter(|r| r.op == OP_STATS).count(), 2);
     }
 
@@ -452,7 +466,13 @@ mod tests {
             .unwrap();
         assert_eq!(backend.connect_count(), 1);
         let seen = seen.await.unwrap();
-        assert_eq!(seen.iter().filter(|r| r.op == OP_LOGIN).count(), 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.op == OP_LOGIN && r.client_proof.is_some())
+                .count(),
+            1,
+            "one login exchange"
+        );
     }
 
     #[tokio::test]
@@ -518,20 +538,30 @@ mod tests {
     async fn a_hung_server_times_out_and_drops_the_session() {
         let (client_side, server_side) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(server_side);
-            let mut line = String::new();
-            // Answer login, then never answer again.
-            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
-                return;
+            let (rd, mut wr) = tokio::io::split(server_side);
+            let mut lines = BufReader::new(rd);
+            let mut account = FakeAccount::new("pw").with_role("Admin");
+            // Answer the login exchange, then never answer again.
+            loop {
+                let mut line = String::new();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req = decode_request(line.trim_end()).unwrap();
+                if req.op != OP_LOGIN {
+                    break;
+                }
+                let reply = account
+                    .answer(&req, Response::ok(req.id))
+                    .unwrap_or_else(|| Response::err(req.id, "invalid credentials"));
+                if wr
+                    .write_all(encode_response(&reply).unwrap().as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
-            let req = decode_request(line.trim_end()).unwrap();
-            let mut ok = Response::ok(req.id);
-            ok.role = Some("Admin".into());
-            let mut wr = lines.into_inner();
-            wr.write_all(encode_response(&ok).unwrap().as_bytes())
-                .await
-                .unwrap();
-            let _ = wr.write_all(&[]).await;
             std::future::pending::<()>().await;
         });
         let backend = Backend::with_fake(target(), vec![RawClient::new(client_side)]);

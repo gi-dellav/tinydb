@@ -16,7 +16,6 @@ use tinydb::db::{
 use tinydb::dbadmin::remove_db_files;
 use tinydb::paths::TinyPaths;
 use tinydb::stats::Stats;
-use tinydb::users;
 use tokio::sync::oneshot;
 
 #[test]
@@ -668,35 +667,6 @@ async fn nulls_blobs_and_reals_survive_a_read() {
     assert_eq!(r.rows[0][1], Value::String(B64.encode([1u8, 2u8])));
     assert_eq!(r.rows[0][2], Value::from(1.5));
     let _ = paths;
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn hash_password_function_is_registered_for_the_users_db() {
-    let (root, _paths) = temp_paths("hashfn");
-    let writes = WriteRegistry::test_registry(root.clone());
-    let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
-    writes
-        .submit("#users", "CREATE TABLE u(name TEXT)".into(), vec![])
-        .await
-        .unwrap();
-    let no_params: Vec<Value> = vec![];
-    // Hashing happens inside SQLite: passwords never leave the writer as
-    // plaintext, and any connection to #users can use the function.
-    let w = writes
-        .submit(
-            "#users",
-            "INSERT INTO u(name) VALUES(hash_password('a-long-secret'))".into(),
-            vec![],
-        )
-        .await
-        .unwrap();
-    assert_eq!(w.rows_affected, 1);
-    let r = reads
-        .read("#users", "SELECT name FROM u", &no_params)
-        .unwrap();
-    let hash = r.rows[0][0].as_str().unwrap().to_string();
-    assert!(users::verify_password("a-long-secret", &hash));
     let _ = std::fs::remove_dir_all(&root);
 }
 

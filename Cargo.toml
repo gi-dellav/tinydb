@@ -8,3 +8,11 @@ resolver = "2"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The login KDF runs on every test login at production cost (64 MiB, 3 trips);
+# unoptimized it would take seconds each and the suite would crawl. Debug
+# builds of the workspace itself stay unoptimized.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

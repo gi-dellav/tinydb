@@ -261,6 +261,10 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "backup")]
     let _backup_task = schedule::spawn(admin.clone(), paths.clone(), backup_cfg.clone());
 
+    // The secret behind the login's fake salts. Read before the port opens, so
+    // a broken `<root>/auth.key` fails startup instead of every login.
+    let auth_secret = Arc::new(users::load_or_create_secret(&paths.auth_key)?);
+
     let state = ServerState {
         writes: writes.clone(),
         reads: reads.clone(),
@@ -269,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
         stats,
         config: config.clone(),
         login_throttle: Arc::new(LoginThrottle::default()),
+        auth_secret,
     };
 
     // Install the stop handlers before the port opens: a SIGTERM sent the

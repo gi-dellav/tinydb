@@ -45,12 +45,12 @@ auth_timeout_ms = 30000        # require the first login this soon, 0 = no limit
 interface bound is always the one you wrote.
 
 Startup tightens permissions on the data root: `<root>`, `dbs/`, `certs/`,
-`backups/` are chmod 0700, `users.db` and `key.pem` 0600. Nothing under the
-root is readable by another account.
+`backups/` are chmod 0700, `users.db`, `key.pem` and `auth.key` 0600. Nothing
+under the root is readable by another account.
 
-Failed logins are throttled per username, checked before the argon2 verify: the
-first three failures are free, then the wait doubles from 1 s up to 15 min. A
-successful login clears it; the table holds at most 4096 names.
+Failed logins are throttled per username, checked before the challenge is
+handed out: the first three failures are free, then the wait doubles from 1 s
+up to 15 min. A successful login clears it; the table holds at most 4096 names.
 
 A connection must complete the TLS handshake within `handshake_timeout_ms` and
 log in within `auth_timeout_ms`, or it is closed and its `max_conns` permit
@@ -58,9 +58,10 @@ goes back. Without those two limits a socket that connects and says nothing
 would hold a permit forever, and `max_conns` such sockets would take the server
 down. Once logged in a connection is never timed out: an idle client is fine.
 
-Passwords are at least 8 characters, everywhere: `passwd` over the protocol,
-`users add`, `--bootstrap-admin` and `--reset-password`. There is one rule, not
-one per entry point.
+Passwords are at least 8 characters, everywhere they are set: `users add`,
+`users passwd`, `--bootstrap-admin` and `--reset-password`. There is one rule,
+not one per entry point. It is a client-side rule for `passwd`: the server only
+ever receives a verifier, so it checks that verifier's Argon2id cost instead.
 
 Creating a database is Admin-only (`db_create`). A Standard account cannot get
 one for free by writing to a name that does not exist: its writes are refused
@@ -134,13 +135,42 @@ tinydb-cli users remove bob
 ```
 
 `users passwd` speaks the `passwd` op — the one write a Standard account may make
-to `#users`, which is otherwise Admin-only. Changing your own password re-sends
-the current one, and a wrong one is throttled exactly like a failed login; the
-new password must be at least 8 characters. An Admin needs no old password (it
-can already rewrite `#users`), so resetting someone else's password needs no raw
-SQL. A session keeps the role it logged in with: a new password applies at the
-next login. Passwords are hashed with argon2 server-side and never stored or
-logged in plaintext.
+to `#users`, which is otherwise Admin-only. Changing your own password proves
+the current one with the same challenge a login uses, and a wrong one is
+throttled exactly like a failed login; the new password must be at least 8
+characters. An Admin needs no old password (it can already rewrite `#users`), so
+resetting someone else's password needs no raw SQL. A session keeps the role it
+logged in with: a new password applies at the next login.
+
+How a password is checked:
+
+- the server stores a *verifier* — a salt, an Argon2id cost, a `StoredKey` and a
+  `ServerKey` — never the password and never a plain hash of it;
+- a login is two frames: the client asks for a challenge (salt, cost, server
+  nonce) and answers with `ClientKey XOR HMAC(StoredKey, transcript)`, so the
+  password itself is not on the wire even inside TLS, and a recorded proof is
+  useless against another exchange;
+- the server answers with `HMAC(ServerKey, transcript)`, which the client
+  checks, so a peer without the account's record cannot pass itself off as the
+  server;
+- the transcript also carries the connection's **channel binding**: keying
+  material exported from the TLS session (`EXPORTER-tinydb-channel-binding`).
+  A machine that can present a certificate the client accepts — a stolen
+  `key.pem`, an `insecure_config` client — still cannot relay the exchange:
+  its two TLS connections export different values, so neither proof verifies;
+- Argon2id (64 MiB, 3 passes) runs on the client, so a login costs the server
+  nothing but a HMAC — an unknown name gets a stand-in salt, so the challenge
+  does not reveal which accounts exist.
+
+Verifiers written by an earlier tinydb are a different format and cannot be
+converted (only a password can make one): recreate the user with `users add`,
+`users passwd` as an Admin, or `--reset-password`.
+
+Nothing is logged in plaintext, and no message in the protocol has a field a
+password could travel in: `login`, `passwd` and `user_add` all take a proof or
+a verifier. `users add` speaks `user_add`, so even an Admin's ``--new-password``
+stays in the CLI process — there is no `hash_password()` SQL function to call
+by accident, and no other way to create an account over the protocol.
 
 Locked out of the only Admin account? Start the server once with
 `--reset-password admin:NEWPASS`. It runs as the server account, which already

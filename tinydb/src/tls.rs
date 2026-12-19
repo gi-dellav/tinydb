@@ -83,7 +83,7 @@ fn generate_self_signed(paths: &TinyPaths) -> anyhow::Result<()> {
 
 /// Write a secret file with owner-only permissions from the first byte: a
 /// `chmod` after the write leaves exactly that readable window open.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]

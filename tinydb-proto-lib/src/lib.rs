@@ -1,12 +1,17 @@
 //! Wire types for the tinydb protocol: one JSON object per line, in both
 //! directions.
 //!
-//! Deliberately dependency-light (`serde` + `serde_json`, no runtime, no
-//! sockets): the server and every client depend on this crate, so a change to
-//! the message shape breaks all of them at compile time instead of silently
-//! at run time.
+//! No runtime, no sockets: the server and every client depend on this crate,
+//! so a change to the message shape breaks all of them at compile time
+//! instead of silently at run time. The one piece of logic here is
+//! [`scram`], the login proof, because both sides must run the same code.
+//!
+//! There is deliberately no field a plaintext password could travel in.
 
 #![forbid(unsafe_code)]
+
+pub mod scram;
+pub mod testing;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +19,7 @@ use serde_json::Value;
 /// Op names understood by the server. Both sides match on these.
 pub const OP_LOGIN: &str = "login";
 pub const OP_PASSWD: &str = "passwd";
+pub const OP_USER_ADD: &str = "user_add";
 pub const OP_READ: &str = "read";
 pub const OP_WRITE: &str = "write";
 pub const OP_WRITE_BATCH: &str = "write_batch";
@@ -51,12 +57,27 @@ pub struct Request {
     pub op: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// `login` / `passwd` step 1: a fresh client nonce (base64url, 32 bytes).
+    /// Starting an exchange is what asks the server for a challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    /// `passwd` payload: the new password. `password` above holds the current
-    /// one when a Standard account changes its own.
+    pub client_nonce: Option<String>,
+    /// `login` / `passwd` step 2: the proof built from the password and the
+    /// nonces (`scram::Proof::client_proof`, base64url). The password itself
+    /// never goes on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_password: Option<String>,
+    pub client_proof: Option<String>,
+    /// step 2: echoes the server nonce from the challenge, so a proof cannot
+    /// be replayed against another exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_nonce: Option<String>,
+    /// `passwd` / `user_add` payload: the new password's verifier
+    /// (`scram::Verifier::encode`). Derived by the client, which is the only
+    /// side that ever held the plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_verifier: Option<String>,
+    /// `user_add` payload: the role of the account being created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,8 +103,11 @@ impl Request {
             id: 0,
             op: op.to_string(),
             username: None,
-            password: None,
-            new_password: None,
+            client_nonce: None,
+            client_proof: None,
+            server_nonce: None,
+            new_verifier: None,
+            role: None,
             db: None,
             sql: None,
             params: None,
@@ -91,6 +115,22 @@ impl Request {
             backup: None,
         }
     }
+}
+
+/// Step 1's answer: everything the client needs to build its proof. Answered
+/// the same way for an account that does not exist, with a stand-in salt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthChallenge {
+    /// [`scram::SCHEME`].
+    pub scheme: String,
+    /// Base64url salt of the stored verifier.
+    pub salt: String,
+    /// Argon2id parameters to derive with (`scram::KdfParams`).
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+    /// Fresh per exchange, base64url. Bound into the proof.
+    pub server_nonce: String,
 }
 
 /// Server -> client. Always carries the request `id`.
@@ -102,6 +142,13 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// `login` / `passwd` step 1: the challenge to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthChallenge>,
+    /// step 2: `HMAC(ServerKey, transcript)`, base64url. Proves the peer holds
+    /// the account's verifier, so a client can refuse a fake server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_proof: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +185,8 @@ impl Response {
             ok: true,
             error: None,
             role: None,
+            auth: None,
+            server_proof: None,
             columns: None,
             rows: None,
             row_count: None,
@@ -252,6 +301,60 @@ mod tests {
         }));
         let back = decode_response(encode_response(&resp).unwrap().trim_end()).unwrap();
         assert_eq!(back.backup.unwrap().bytes, 4096);
+    }
+
+    #[test]
+    fn a_login_exchange_roundtrips_without_a_password_field() {
+        let mut ask = Request::new(OP_LOGIN);
+        ask.id = 1;
+        ask.username = Some("alice".into());
+        ask.client_nonce = Some("bm9uY2U".into());
+        let line = encode_request(&ask).unwrap();
+        assert!(line.contains("client_nonce"), "{line}");
+        assert!(
+            !line.contains("password"),
+            "no field could carry one: {line}"
+        );
+
+        let mut challenge = Response::ok(1);
+        challenge.auth = Some(AuthChallenge {
+            scheme: scram::SCHEME.into(),
+            salt: "c2FsdA".into(),
+            m_kib: 65536,
+            t: 3,
+            p: 1,
+            server_nonce: "c25vbmNl".into(),
+        });
+        let back = decode_response(encode_response(&challenge).unwrap().trim_end()).unwrap();
+        assert_eq!(back.auth, challenge.auth);
+        // A reply that knows nothing about the exchange still decodes.
+        assert!(
+            decode_response(r#"{"id":1,"ok":true,"role":"Admin"}"#)
+                .unwrap()
+                .auth
+                .is_none()
+        );
+
+        let mut proof = Request::new(OP_LOGIN);
+        proof.id = 2;
+        proof.client_proof = Some("cHJvb2Y".into());
+        proof.server_nonce = Some("c25vbmNl".into());
+        let mut answer = Response::ok(2);
+        answer.server_proof = Some("c2ln".into());
+        assert_eq!(
+            decode_request(encode_request(&proof).unwrap().trim_end())
+                .unwrap()
+                .client_proof
+                .as_deref(),
+            Some("cHJvb2Y")
+        );
+        assert_eq!(
+            decode_response(encode_response(&answer).unwrap().trim_end())
+                .unwrap()
+                .server_proof
+                .as_deref(),
+            Some("c2ln")
+        );
     }
 
     #[test]

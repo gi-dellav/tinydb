@@ -14,10 +14,10 @@ fn request(op: &str) -> Request {
 }
 
 fn session(role: Option<Role>) -> Session {
-    Session {
-        username: role.map(|_| "u".to_string()),
-        role,
-    }
+    let mut session = Session::default();
+    session.username = role.map(|_| "u".to_string());
+    session.role = role;
+    session
 }
 
 #[test]
@@ -254,10 +254,11 @@ mod e2e {
     use tinydb::stats::Stats;
     use tinydb::throttle::LoginThrottle;
     use tinydb::users;
+    use tinydb_proto_lib::scram::{self, KdfParams, Prover, Verifier};
     use tinydb_proto_lib::{
         OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP, OP_DB_LIST,
-        OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_WRITE, OP_WRITE_BATCH,
-        encode_request,
+        OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_USER_ADD, OP_WRITE,
+        OP_WRITE_BATCH, encode_request,
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
@@ -296,6 +297,7 @@ mod e2e {
             let acceptor =
                 tinydb::tls::acceptor(tinydb::tls::load_or_generate(&paths, false).unwrap());
             let cert_pem = std::fs::read(&paths.cert_file).unwrap();
+            let auth_secret = Arc::new(users::load_or_create_secret(&paths.auth_key).unwrap());
             let paths = Arc::new(paths);
             let stats = Arc::new(Stats::default());
             let writes = WriteRegistry::new(paths.clone(), config.clone(), stats.clone());
@@ -313,6 +315,7 @@ mod e2e {
                 config: config.clone(),
                 admin: Arc::new(admin),
                 login_throttle: Arc::new(LoginThrottle::default()),
+                auth_secret,
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -360,11 +363,19 @@ mod e2e {
                 .connect(name, tcp)
                 .await
                 .expect("TLS handshake");
+            let binding = tls
+                .get_ref()
+                .1
+                .export_keying_material([0u8; 32], scram::EXPORTER_LABEL, None)
+                .unwrap()
+                .to_vec();
             let (reader, writer) = tokio::io::split(tls);
             Client {
                 reader: BufReader::new(reader),
                 writer,
                 next_id: 0,
+                user: None,
+                channel_binding: binding,
             }
         }
     }
@@ -373,6 +384,10 @@ mod e2e {
         reader: BufReader<ReadHalf<ClientTls<TcpStream>>>,
         writer: WriteHalf<ClientTls<TcpStream>>,
         next_id: u64,
+        /// Who logged in: a password change proves that account.
+        user: Option<String>,
+        /// What the TLS session exported, as a real client derives it.
+        channel_binding: Vec<u8>,
     }
 
     impl Client {
@@ -397,17 +412,107 @@ mod e2e {
         async fn send_raw(&mut self, raw: &[u8]) {
             self.writer.write_all(raw).await.unwrap();
         }
+
+        /// One whole proof exchange, the way a real client does it: ask for
+        /// the challenge, then answer it. `caller` is the account whose
+        /// verifier the server checks (for `passwd`, the logged-in one).
+        async fn exchange(
+            &mut self,
+            op: &str,
+            user: Option<&str>,
+            caller: &str,
+            password: &str,
+            new_verifier: Option<String>,
+        ) -> Response {
+            let client_nonce = scram::random_nonce();
+            let mut ask = req(op);
+            ask.username = user.map(str::to_string);
+            ask.client_nonce = Some(scram::b64(&client_nonce));
+            let asked = self.send(ask).await;
+            // No challenge means the server refused step 1 (throttled, say):
+            // hand its answer back as it is.
+            let Some(challenge) = asked.auth.clone() else {
+                return asked;
+            };
+            let prover = Prover::new(
+                password,
+                &scram::unb64(&challenge.salt).unwrap(),
+                KdfParams {
+                    m_kib: challenge.m_kib,
+                    t: challenge.t,
+                    p: challenge.p,
+                },
+            )
+            .unwrap();
+            let server_nonce = scram::unb64(&challenge.server_nonce).unwrap();
+            let proof = prover.prove(&scram::transcript(
+                caller,
+                &client_nonce,
+                &server_nonce,
+                &self.channel_binding,
+            ));
+            let mut answer = req(op);
+            answer.username = user.map(str::to_string);
+            answer.client_proof = Some(scram::b64(&proof.client_proof));
+            answer.server_nonce = Some(challenge.server_nonce.clone());
+            answer.new_verifier = new_verifier;
+            let resp = self.send(answer).await;
+            if resp.ok {
+                assert_eq!(
+                    resp.server_proof.as_deref(),
+                    Some(scram::b64(&proof.server_signature).as_str()),
+                    "the client authenticates the server"
+                );
+            }
+            resp
+        }
+
+        /// Add an account, deriving the verifier here like a real client.
+        async fn user_add(&mut self, name: &str, role: &str, pw: &str) -> Response {
+            let mut r = req(OP_USER_ADD);
+            r.username = Some(name.to_string());
+            r.role = Some(role.to_string());
+            r.new_verifier = Some(scram::new_verifier(pw).unwrap());
+            self.send(r).await
+        }
+
+        /// Log in, remembering the account for later password changes.
+        async fn login(&mut self, name: &str, pw: &str) -> Response {
+            let resp = self.exchange(OP_LOGIN, Some(name), name, pw, None).await;
+            if resp.ok {
+                self.user = Some(name.to_string());
+            }
+            resp
+        }
+
+        /// Change a password: with `current`, prove the logged-in caller's
+        /// password (what a Standard account must do); without it, this is an
+        /// Admin reset in one request.
+        async fn passwd(
+            &mut self,
+            target: Option<&str>,
+            current: Option<&str>,
+            new: &str,
+        ) -> Response {
+            let new_verifier = scram::new_verifier(new).unwrap();
+            match current {
+                Some(pw) => {
+                    let caller = self.user.clone().expect("log in first");
+                    self.exchange(OP_PASSWD, target, &caller, pw, Some(new_verifier))
+                        .await
+                }
+                None => {
+                    let mut r = req(OP_PASSWD);
+                    r.username = target.map(str::to_string);
+                    r.new_verifier = Some(new_verifier);
+                    self.send(r).await
+                }
+            }
+        }
     }
 
     fn req(op: &str) -> Request {
         Request::new(op)
-    }
-
-    fn login(name: &str, pw: &str) -> Request {
-        let mut r = req(OP_LOGIN);
-        r.username = Some(name.to_string());
-        r.password = Some(pw.to_string());
-        r
     }
 
     fn db_req(op: &str, db: &str) -> Request {
@@ -459,15 +564,21 @@ mod e2e {
             );
         }
 
-        // Login needs both fields, and wrong credentials are just wrong.
+        // Step 1 needs a name and a nonce; there is no password field at all,
+        // and a proof nobody asked for is refused before any check.
+        assert!(err_text(&c.send(req(OP_LOGIN)).await).contains("requires username"));
         let mut half = req(OP_LOGIN);
         half.username = Some("root".to_string());
-        assert!(err_text(&c.send(half).await).contains("requires username and password"));
-        assert!(err_text(&c.send(login("root", "nope")).await).contains("invalid credentials"));
-        assert!(
-            err_text(&c.send(login("ghost", "password")).await).contains("invalid credentials")
-        );
-        let ok = c.send(login("root", "password")).await;
+        assert!(err_text(&c.send(half).await).contains("client_nonce"));
+        let mut early = req(OP_LOGIN);
+        early.username = Some("root".to_string());
+        early.client_proof = Some(scram::b64(&[0u8; 32]));
+        early.server_nonce = Some(scram::b64(&scram::random_nonce()));
+        assert!(err_text(&c.send(early).await).contains("invalid credentials"));
+        // Wrong credentials are just wrong, and an unknown name looks the same.
+        assert!(err_text(&c.login("root", "nope").await).contains("invalid credentials"));
+        assert!(err_text(&c.login("ghost", "password").await).contains("invalid credentials"));
+        let ok = c.login("root", "password").await;
         assert!(ok.ok);
         assert_eq!(ok.role.as_deref(), Some("Admin"));
 
@@ -597,7 +708,7 @@ mod e2e {
     async fn standard_users_are_bound_by_the_access_matrix() {
         let h = Harness::start(DbConfig::default()).await;
         let mut admin = h.connect().await;
-        assert!(admin.send(login("root", "password")).await.ok);
+        assert!(admin.login("root", "password").await.ok);
         assert!(admin.send(db_req(OP_DB_CREATE, "~shared")).await.ok);
         assert!(admin.send(db_req(OP_DB_CREATE, "shop")).await.ok);
         assert!(
@@ -611,7 +722,7 @@ mod e2e {
         );
 
         let mut bob = h.connect().await;
-        let logged = bob.send(login("bob", "password")).await;
+        let logged = bob.login("bob", "password").await;
         assert_eq!(logged.role.as_deref(), Some("Standard"));
         // Only the databases bob may open are advertised.
         assert_eq!(
@@ -646,11 +757,11 @@ mod e2e {
     async fn only_admin_can_create_a_database_implicitly() {
         let h = Harness::start(DbConfig::default()).await;
         let mut admin = h.connect().await;
-        assert!(admin.send(login("root", "password")).await.ok);
+        assert!(admin.login("root", "password").await.ok);
         assert!(admin.send(db_req(OP_DB_CREATE, "shop")).await.ok);
 
         let mut bob = h.connect().await;
-        assert!(bob.send(login("bob", "password")).await.ok);
+        assert!(bob.login("bob", "password").await.ok);
         let err = err_text(&bob.send(write_req("ghost", "CREATE TABLE t(x)")).await);
         assert!(err.contains("does not exist"), "{err}");
         assert!(!h.paths.db_path("ghost").unwrap().exists());
@@ -673,7 +784,7 @@ mod e2e {
         })
         .await;
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "password")).await.ok);
+        assert!(c.login("root", "password").await.ok);
         // One over-long line: the connection is closed instead of buffered.
         c.send_raw(&[b'x'; 2048]).await;
         c.send_raw(b"\n").await;
@@ -690,7 +801,7 @@ mod e2e {
         // A peer that connects and says nothing holds no permit forever.
         let silent = TcpStream::connect(h.addr).await.unwrap();
         let mut fresh = h.connect().await;
-        assert!(fresh.send(login("root", "password")).await.ok);
+        assert!(fresh.login("root", "password").await.ok);
         drop(silent);
         fresh.send_raw(b"\n").await;
         assert!(fresh.send(req(OP_STATS)).await.ok);
@@ -705,7 +816,7 @@ mod e2e {
         })
         .await;
         let mut first = h.connect().await;
-        assert!(first.send(login("root", "password")).await.ok);
+        assert!(first.login("root", "password").await.ok);
         // The permit is held for the whole connection: this one is refused.
         let extra = TcpStream::connect(h.addr).await.unwrap();
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -747,17 +858,25 @@ mod e2e {
                 .connect(name, tcp)
                 .await
             {
+                let binding = tls
+                    .get_ref()
+                    .1
+                    .export_keying_material([0u8; 32], scram::EXPORTER_LABEL, None)
+                    .unwrap()
+                    .to_vec();
                 let (reader, writer) = tokio::io::split(tls);
                 served = Some(Client {
                     reader: BufReader::new(reader),
                     writer,
                     next_id: 0,
+                    user: None,
+                    channel_binding: binding,
                 });
                 break;
             }
         }
         let mut c = served.expect("the permit came back after the handshake timeout");
-        assert!(c.send(login("root", "password")).await.ok);
+        assert!(c.login("root", "password").await.ok);
         h.stop().await;
     }
 
@@ -783,7 +902,7 @@ mod e2e {
 
         // Logged in first: the same silence is fine.
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "password")).await.ok);
+        assert!(c.login("root", "password").await.ok);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         c.send_raw(b"\n").await;
         assert!(c.send(req(OP_STATS)).await.ok);
@@ -796,14 +915,14 @@ mod e2e {
         let mut c = h.connect().await;
         // The free attempts are ordinary rejections...
         for _ in 0..4 {
-            assert!(err_text(&c.send(login("root", "nope")).await).contains("invalid credentials"));
+            assert!(err_text(&c.login("root", "nope").await).contains("invalid credentials"));
         }
         // ...and the next call is refused before argon2 runs, right password or not.
-        let msg = err_text(&c.send(login("root", "password")).await);
+        let msg = err_text(&c.login("root", "password").await);
         assert!(msg.contains("too many failed logins"), "{msg}");
         // The wait expires on its own; a good login then clears the counter.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert!(c.send(login("root", "password")).await.ok);
+        assert!(c.login("root", "password").await.ok);
         assert!(c.send(req(OP_STATS)).await.ok);
         h.stop().await;
     }
@@ -812,7 +931,7 @@ mod e2e {
     async fn shutdown_drains_an_idle_connection_and_a_bare_handshake() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "password")).await.ok);
+        assert!(c.login("root", "password").await.ok);
         // A second peer that opens a socket but never starts the handshake.
         let _silent = TcpStream::connect(h.addr).await.unwrap();
         // Give the listener a moment to accept both before shutting down.
@@ -824,31 +943,35 @@ mod e2e {
         let _ = h.paths;
     }
 
-    fn passwd(target: Option<&str>, current: Option<&str>, new: &str) -> Request {
-        let mut r = req(OP_PASSWD);
-        r.username = target.map(str::to_string);
-        r.password = current.map(str::to_string);
-        r.new_password = Some(new.to_string());
-        r
-    }
-
     #[tokio::test]
     async fn a_standard_account_changes_its_own_password() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("bob", "password")).await.ok);
+        assert!(c.login("bob", "password").await.ok);
 
         // The current password is required, checked, and the new one is long
         // enough to be worth storing.
-        let msg = err_text(&c.send(passwd(None, None, "another-password")).await);
-        assert!(msg.contains("the current one"), "{msg}");
-        let msg = err_text(
-            &c.send(passwd(None, Some("wrong"), "another-password"))
-                .await,
-        );
+        let msg = err_text(&c.passwd(None, None, "another-password").await);
+        assert!(msg.contains("current password"), "{msg}");
+        let msg = err_text(&c.passwd(None, Some("wrong"), "another-password").await);
         assert!(msg.contains("invalid credentials"), "{msg}");
-        let msg = err_text(&c.send(passwd(None, Some("password"), "short")).await);
-        assert!(msg.contains("at least 8"), "{msg}");
+        // The new password arrives as a verifier, so its length is the client's
+        // rule (the CLI and client-lib check it); the server checks the cost
+        // instead, and refuses a verifier below the Argon2id floor.
+        let cheap = Verifier {
+            params: KdfParams {
+                m_kib: 1024,
+                t: 1,
+                p: 1,
+            },
+            salt: vec![1u8; scram::SALT_LEN],
+            stored_key: [0u8; 32],
+            server_key: [0u8; 32],
+        };
+        let mut cheap_req = req(OP_PASSWD);
+        cheap_req.new_verifier = Some(cheap.encode());
+        let msg = err_text(&c.send(cheap_req).await);
+        assert!(msg.contains("outside the accepted range"), "{msg}");
 
         // #users stays Admin-only for everyone else: passwd is the one way a
         // Standard account may write there.
@@ -862,16 +985,16 @@ mod e2e {
         assert!(msg.contains("admin-only"), "{msg}");
 
         assert!(
-            c.send(passwd(None, Some("password"), "another-password"))
+            c.passwd(None, Some("password"), "another-password")
                 .await
                 .ok
         );
-        assert!(err_text(&c.send(login("bob", "password")).await).contains("invalid credentials"));
-        assert!(c.send(login("bob", "another-password")).await.ok);
+        assert!(err_text(&c.login("bob", "password").await).contains("invalid credentials"));
+        assert!(c.login("bob", "another-password").await.ok);
 
         // Another user's password is out of reach, even with the right own one.
         let msg = err_text(
-            &c.send(passwd(Some("root"), Some("another-password"), "hijack-pw"))
+            &c.passwd(Some("root"), Some("another-password"), "hijack-pw")
                 .await,
         );
         assert!(msg.contains("only Admin"), "{msg}");
@@ -882,21 +1005,19 @@ mod e2e {
     async fn an_admin_resets_any_password_without_the_old_one() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("root", "password")).await.ok);
+        assert!(c.login("root", "password").await.ok);
 
         // An Admin can already rewrite #users, so no old password is demanded.
-        assert!(c.send(passwd(Some("bob"), None, "reset-by-admin")).await.ok);
-        let msg = err_text(&c.send(passwd(Some("ghost"), None, "reset-by-admin")).await);
+        assert!(c.passwd(Some("bob"), None, "reset-by-admin").await.ok);
+        let msg = err_text(&c.passwd(Some("ghost"), None, "reset-by-admin").await);
         assert!(msg.contains("no such user"), "{msg}");
         // ...including for itself, so a forgotten admin password is fixable
         // without stopping the server (see also `--reset-password`).
-        assert!(c.send(passwd(None, None, "root-new-password")).await.ok);
+        assert!(c.passwd(None, None, "root-new-password").await.ok);
 
         let mut bob = h.connect().await;
-        assert!(
-            err_text(&bob.send(login("bob", "password")).await).contains("invalid credentials")
-        );
-        let ok = bob.send(login("bob", "reset-by-admin")).await;
+        assert!(err_text(&bob.login("bob", "password").await).contains("invalid credentials"));
+        let ok = bob.login("bob", "reset-by-admin").await;
         assert!(ok.ok);
         assert_eq!(ok.role.as_deref(), Some("Standard"));
         h.stop().await;
@@ -906,21 +1027,166 @@ mod e2e {
     async fn a_throttled_account_cannot_brute_force_its_own_password() {
         let h = Harness::start(DbConfig::default()).await;
         let mut c = h.connect().await;
-        assert!(c.send(login("bob", "password")).await.ok);
+        assert!(c.login("bob", "password").await.ok);
         for _ in 0..4 {
-            let msg = err_text(
-                &c.send(passwd(None, Some("guess"), "another-password"))
-                    .await,
-            );
+            let msg = err_text(&c.passwd(None, Some("guess"), "another-password").await);
             assert!(msg.contains("invalid credentials"), "{msg}");
         }
         // Guessing is a login attempt: the same backoff applies, checked
         // before argon2 runs — even the right password waits now.
-        let msg = err_text(
-            &c.send(passwd(None, Some("password"), "another-password"))
-                .await,
-        );
+        let msg = err_text(&c.passwd(None, Some("password"), "another-password").await);
         assert!(msg.contains("too many failed logins"), "{msg}");
+        h.stop().await;
+    }
+
+    /// The TLS channel binding is not negotiable: a proof built for another
+    /// session — or with the binding left out — does not verify here. This is
+    /// what stops a peer that can present an accepted certificate from relaying
+    /// a login between its own two TLS connections.
+    #[tokio::test]
+    async fn a_proof_bound_to_another_channel_is_refused() {
+        let h = Harness::start(DbConfig::default()).await;
+        for binding in [b"".as_slice(), b"another-tls-session".as_slice()] {
+            let mut c = h.connect().await;
+            let client_nonce = scram::random_nonce();
+            let mut ask = req(OP_LOGIN);
+            ask.username = Some("root".to_string());
+            ask.client_nonce = Some(scram::b64(&client_nonce));
+            let challenge = c.send(ask).await.auth.unwrap();
+            let prover = Prover::new(
+                "password",
+                &scram::unb64(&challenge.salt).unwrap(),
+                KdfParams {
+                    m_kib: challenge.m_kib,
+                    t: challenge.t,
+                    p: challenge.p,
+                },
+            )
+            .unwrap();
+            let proof = prover.prove(&scram::transcript(
+                "root",
+                &client_nonce,
+                &scram::unb64(&challenge.server_nonce).unwrap(),
+                binding,
+            ));
+            let mut answer = req(OP_LOGIN);
+            answer.username = Some("root".to_string());
+            answer.client_proof = Some(scram::b64(&proof.client_proof));
+            answer.server_nonce = Some(challenge.server_nonce.clone());
+            let refused = c.send(answer).await;
+            assert!(
+                err_text(&refused).contains("invalid credentials"),
+                "a proof for another channel must not log in"
+            );
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_admin_adds_a_user_who_can_then_log_in() {
+        let h = Harness::start(DbConfig::default()).await;
+        let mut admin = h.connect().await;
+        assert!(admin.login("root", "password").await.ok);
+
+        // A name is one account, and the verifier is checked like `passwd` does.
+        assert!(
+            admin
+                .user_add("carol", "Standard", "carol-password")
+                .await
+                .ok
+        );
+        let msg = err_text(&admin.user_add("carol", "Standard", "carol-password").await);
+        assert!(msg.contains("already exists"), "{msg}");
+
+        // A cheap verifier is refused: a client must not be able to plant an
+        // account whose leaked record cracks in milliseconds.
+        let mut cheap = req(OP_USER_ADD);
+        cheap.username = Some("dave".to_string());
+        cheap.role = Some("Standard".to_string());
+        let cheap_verifier = scram::new_verifier("dave-password")
+            .unwrap()
+            .replace("m=65536", "m=1024");
+        assert!(cheap_verifier.contains("m=1024"), "{cheap_verifier}");
+        cheap.new_verifier = Some(cheap_verifier);
+        let msg = err_text(&admin.send(cheap).await);
+        assert!(msg.contains("cost outside the accepted range"), "{msg}");
+
+        // Missing role, missing verifier, missing name: all refused, in words.
+        let mut no_role = req(OP_USER_ADD);
+        no_role.username = Some("dave".to_string());
+        no_role.new_verifier = Some(scram::new_verifier("dave-password").unwrap());
+        assert!(err_text(&admin.send(no_role).await).contains("role Standard or Admin"));
+        let mut no_verifier = req(OP_USER_ADD);
+        no_verifier.username = Some("dave".to_string());
+        no_verifier.role = Some("Standard".to_string());
+        assert!(err_text(&admin.send(no_verifier).await).contains("new_verifier"));
+
+        // The new account can log in, and cannot add accounts of its own.
+        let mut carol = h.connect().await;
+        let logged = carol.login("carol", "carol-password").await;
+        assert!(logged.ok);
+        assert_eq!(logged.role.as_deref(), Some("Standard"));
+        let msg = err_text(&carol.user_add("eve", "Admin", "eve-password").await);
+        assert!(msg.contains("Admin-only"), "{msg}");
+
+        // Nor can anyone who has not logged in at all.
+        let mut anon = h.connect().await;
+        let msg = err_text(&anon.user_add("eve", "Admin", "eve-password").await);
+        assert!(msg.contains("not authenticated"), "{msg}");
+        h.stop().await;
+    }
+
+    /// The real client library talking to the real server: `connect` derives
+    /// the channel binding, `login` proves the password, `user_add` and
+    /// `passwd` send verifiers. No test double on either side, so a drift in
+    /// the exchange (or in the exporter) fails here.
+    #[tokio::test]
+    async fn the_client_library_drives_the_real_server() {
+        let h = Harness::start(DbConfig::default()).await;
+        let tls = || {
+            tinydb_client_lib::pinned::PinnedCert::from_bytes(&h.cert_pem)
+                .unwrap()
+                .client_config()
+        };
+        let mut admin = tinydb_client_lib::client::connect("127.0.0.1", h.addr.port(), tls())
+            .await
+            .expect("connect over TLS");
+        assert_eq!(admin.login("root", "password").await.unwrap(), "Admin");
+        assert!(
+            admin
+                .user_add("carol", "Standard", "carol-password")
+                .await
+                .unwrap()
+                .ok
+        );
+        assert!(
+            admin
+                .passwd(Some("carol"), None, "carol-new-password")
+                .await
+                .unwrap()
+                .ok
+        );
+
+        let mut carol = tinydb_client_lib::client::connect("127.0.0.1", h.addr.port(), tls())
+            .await
+            .expect("connect over TLS");
+        // The password the Admin reset it to, proved without sending it.
+        assert_eq!(
+            carol.login("carol", "carol-new-password").await.unwrap(),
+            "Standard"
+        );
+        assert!(
+            carol
+                .passwd(None, Some("carol-new-password"), "carol-third-password")
+                .await
+                .unwrap()
+                .ok
+        );
+        // A wrong password is still just a refusal, not a broken connection.
+        let mut wrong = tinydb_client_lib::client::connect("127.0.0.1", h.addr.port(), tls())
+            .await
+            .expect("connect over TLS");
+        assert!(wrong.login("carol", "carol-password").await.is_err());
         h.stop().await;
     }
 }
