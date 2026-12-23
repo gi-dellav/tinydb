@@ -50,10 +50,14 @@ The cost travels with the verifier, so a later default change still verifies
 what an earlier one stored. Two bounds apply:
 
 - a cost the **server** accepts in a verifier a client derived (`passwd`,
-  `user_add`): `m` 19456–1048576 KiB, `t` 2–16, `p` 1–16. Below the floor a
-  leaked `users.db` is cheap to grind; above the ceiling one login becomes
-  unmeterable work. Anything outside is refused with
-  `"new_verifier: argon2id cost outside the accepted range (…) "`;
+  `user_add`): exactly the default — `m` 65536 KiB, `t` 3, `p` 1 — with a
+  16-byte salt. Below the floor a leaked `users.db` is cheap to grind, above
+  the ceiling one login becomes unmeterable work, and *any* other value would
+  show up in the challenge a login gets back: a store whose records all look
+  alike is what keeps "unknown account" and "real account" the same answer.
+  Anything else is refused with `"new_verifier: argon2id cost outside the
+  accepted range (…)"`, and a stored record that is outside the bounds is
+  treated as no record at all;
 - a cost a **client** accepts from a challenge: the same ceilings, and a
   floor of `m >= 8`, `t >= 1`, `p >= 1`. A hostile peer cannot talk a client
   into deriving terabytes; a server already has the record and needs no floor.

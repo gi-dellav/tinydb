@@ -41,6 +41,58 @@ pub struct ServerState {
     /// Per-install secret (`<root>/auth.key`) behind the fake salts that make
     /// the login challenge useless for enumerating accounts.
     pub auth_secret: Arc<[u8; 32]>,
+    /// Account epochs: what ends a session that is already open.
+    pub sessions: Arc<SessionEpochs>,
+}
+
+/// One counter per account, bumped when its credentials change.
+///
+/// A connection owns its session and nothing else keeps a list of them, so a
+/// password change would otherwise leave every session already logged in as
+/// that account alive for as long as the socket lives — which, for a client
+/// that never disconnects, is forever. Each session records the epoch it
+/// logged in under; a request whose epoch no longer matches is answered as a
+/// fresh connection would be, and the session is dropped.
+#[derive(Default)]
+pub struct SessionEpochs {
+    inner: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Bumped by [`SessionEpochs::revoke_all`]: an edit of the account table
+    /// that the server did not make itself (a raw `write` on `#users`) says
+    /// nothing about *which* accounts changed, so it costs every session its
+    /// cached role and nothing finer is safe.
+    world: std::sync::atomic::AtomicU64,
+}
+
+impl SessionEpochs {
+    /// The account's current epoch: 0 until something revokes it.
+    pub fn epoch(&self, username: &str) -> u64 {
+        self.lock().get(username).copied().unwrap_or(0)
+    }
+
+    /// End every session for `username` and return the new epoch, so the
+    /// connection that caused the change (a password change on itself) can
+    /// stay logged in.
+    pub fn revoke(&self, username: &str) -> u64 {
+        let mut map = self.lock();
+        let next = map.get(username).copied().unwrap_or(0).saturating_add(1);
+        map.insert(username.to_string(), next);
+        next
+    }
+
+    /// End every session in the process; returns the new world epoch for the
+    /// caller to adopt if it wants to stay logged in.
+    pub fn revoke_all(&self) -> u64 {
+        self.world.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The current world epoch.
+    pub fn world(&self) -> u64 {
+        self.world.load(Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Read one `\n`-terminated line, refusing to buffer more than `max` bytes.
@@ -103,10 +155,34 @@ struct Pending {
     server_nonce: Vec<u8>,
 }
 
+/// Failed credential checks one connection may make. The throttle is keyed by
+/// username, so it stops a guessing run against *one* account but not a spray
+/// across thousands of names — each of which gets three free guesses. Counting
+/// per connection closes that, and a client that fails this often is better off
+/// reconnecting anyway.
+pub const MAX_CONN_FAILURES: u32 = 10;
+
+/// `Some(error)` once this connection has spent its failure budget.
+fn conn_budget_spent(session: &Session) -> Option<String> {
+    (session.failures >= MAX_CONN_FAILURES).then(|| {
+        format!(
+            "too many failed logins on this connection ({MAX_CONN_FAILURES}); reconnect to try again"
+        )
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct Session {
     pub username: Option<String>,
     pub role: Option<Role>,
+    /// The account's epoch when this session logged in (see [`SessionEpochs`]).
+    epoch: u64,
+    /// The world epoch (an out-of-band edit of the account table) it belongs to.
+    world: u64,
+    /// Failed credential checks on this connection, so one socket cannot spray
+    /// guesses at many accounts (the throttle is per name, which stops a run
+    /// against one account and nothing else).
+    failures: u32,
     pending: Option<Pending>,
     /// RFC 9266 style channel binding: the TLS session's exporter, mixed into
     /// every proof transcript on this connection. Empty only in tests, which
@@ -270,7 +346,57 @@ async fn handle_connection(
     }
 }
 
+/// Bring the session in line with the account it belongs to.
+///
+/// A session holds a copy of the role its account row had at login, plus the
+/// epochs that say whether the *server* changed that row since. Both can be
+/// stale: another process (`tinydb-cli users ...` against the same root) can
+/// demote, delete or re-key the account while this connection sits logged in
+/// as it, and an Admin that keeps acting on the role it logged in with is an
+/// Admin that no longer exists. So the row is read again here — one indexed
+/// lookup on a tiny database, per authenticated request — and the session is
+/// dropped when the account is gone or its epoch moved.
+async fn refresh_session(
+    req: &Request,
+    session: &mut Session,
+    state: &ServerState,
+) -> Option<Response> {
+    let username = session.username.clone()?;
+    if session.epoch != state.sessions.epoch(&username) || session.world != state.sessions.world() {
+        return Some(end_session(
+            req.id,
+            session,
+            "session ended (the account changed): log in again",
+        ));
+    }
+    let users_db = state.paths.users_db.clone();
+    let who = username.clone();
+    let id = req.id;
+    match run_blocking("session", id, move || users::role_of(&users_db, &who)).await {
+        Ok(Some(role)) => {
+            session.role = Some(role);
+            None
+        }
+        Ok(None) => Some(end_session(
+            id,
+            session,
+            "session ended (the account is gone): log in again",
+        )),
+        Err(resp) => Some(resp),
+    }
+}
+
+/// Drop everything this connection was allowed to do.
+fn end_session(id: u64, session: &mut Session, why: &str) -> Response {
+    session.username = None;
+    session.role = None;
+    Response::err(id, why)
+}
+
 async fn dispatch(req: Request, session: &mut Session, state: &ServerState) -> Response {
+    if let Some(resp) = refresh_session(&req, session, state).await {
+        return resp;
+    }
     match req.op.as_str() {
         OP_LOGIN => op_login(req, session, state).await,
         OP_PASSWD => op_passwd(req, session, state).await,
@@ -426,6 +552,9 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
         return Response::err(req.id, "login requires username");
     };
     let id = req.id;
+    if let Some(msg) = conn_budget_spent(session) {
+        return Response::err(id, msg);
+    }
     if let Some(wait) = state.login_throttle.check(&username) {
         return Response::err(id, too_many(wait));
     }
@@ -440,12 +569,16 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
         );
         let Some((signature, pending)) = done else {
             state.login_throttle.failure(&username);
+            session.failures = session.failures.saturating_add(1);
             return Response::err(id, "invalid credentials");
         };
         state.login_throttle.success(&username);
         let role = pending.role;
+        session.epoch = state.sessions.epoch(&pending.username);
+        session.world = state.sessions.world();
         session.username = Some(pending.username);
         session.role = role;
+        session.failures = 0;
         let mut r = Response::ok(id);
         r.role = role.map(|r| r.as_str().to_string());
         r.server_proof = Some(scram::b64(&signature));
@@ -482,11 +615,18 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
 /// Deliberately bypasses `check_access`: that Admin-only gate on `#users` is
 /// exactly what blocks self-service.
 async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> Response {
-    let (caller, role) = match (&session.username, session.role) {
-        (Some(username), Some(role)) => (username.clone(), role),
+    let caller = match (&session.username, session.role) {
+        (Some(username), Some(_)) => username.clone(),
         _ => return Response::err(req.id, "not authenticated: call login first"),
     };
     let id = req.id;
+    if let Some(msg) = conn_budget_spent(session) {
+        return Response::err(id, msg);
+    }
+    // The Admin shortcut is decided from the role the account has *now*:
+    // `dispatch` read the row again on the way in, so a demotion since login
+    // has already taken the shortcut away.
+    let role = session.role.unwrap_or(Role::Standard);
     let target = req.username.clone().unwrap_or_else(|| caller.clone());
     let must_prove = !role.is_admin();
     if must_prove && target != caller {
@@ -540,6 +680,7 @@ async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> 
             }
             _ => {
                 state.login_throttle.failure(&caller);
+                session.failures = session.failures.saturating_add(1);
                 return Response::err(id, "invalid credentials");
             }
         }
@@ -557,6 +698,13 @@ async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> 
         .await
     {
         Ok(w) if w.rows_affected == 1 => {
+            // A new verifier invalidates every other session opened with the
+            // old one; this connection keeps its session, since it is the one
+            // that just proved itself (or is an Admin acting on an account).
+            let epoch = state.sessions.revoke(&target);
+            if session.username.as_deref() == Some(target.as_str()) {
+                session.epoch = epoch;
+            }
             let mut r = Response::ok(id);
             // Same signature as a login: the caller proved itself, so it gets
             // the proof that the peer holds the verifier back.
@@ -569,23 +717,28 @@ async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> 
 }
 
 /// A verifier a client derived, checked before it becomes someone's stored
-/// record: it must parse, and its Argon2id cost must be one that makes a leaked
-/// `users.db` expensive to grind. Both paths that take one (`passwd`,
-/// `user_add`) come through here, so neither can store a weak record.
+/// record. Both paths that take one (`passwd`, `user_add`) come through here.
+///
+/// It must parse and carry exactly the cost this server writes itself: a
+/// cheaper one would make a leaked `users.db` cheap to grind, an expensive one
+/// would make every later login unmeterable work, and *any* other one would be
+/// visible in the challenge a login gets back — which is precisely what tells
+/// a real account from an unknown one. The salt must be the standard length
+/// for the same reason.
 fn check_new_verifier(id: u64, text: &str) -> Result<Verifier, Response> {
     let parsed =
         Verifier::parse(text).map_err(|e| Response::err(id, format!("new_verifier: {e}")))?;
-    if !parsed.params.is_within_bounds() {
+    let want = KdfParams::DEFAULT;
+    if parsed.params != want || parsed.salt.len() != scram::SALT_LEN {
         return Err(Response::err(
             id,
             format!(
-                "new_verifier: argon2id cost outside the accepted range (m {}-{}, t {}-{}, p {}-{})",
-                KdfParams::MIN.m_kib,
-                KdfParams::MAX.m_kib,
-                KdfParams::MIN.t,
-                KdfParams::MAX.t,
-                KdfParams::MIN.p,
-                KdfParams::MAX.p
+                "new_verifier: argon2id cost outside the accepted range \
+                 (want m {}, t {}, p {} and a {}-byte salt; use the client's own derivation)",
+                want.m_kib,
+                want.t,
+                want.p,
+                scram::SALT_LEN
             ),
         ));
     }
@@ -763,7 +916,17 @@ async fn op_read(req: Request, session: &Session, state: &ServerState) -> Respon
     })
 }
 
-async fn op_write(req: Request, session: &Session, state: &ServerState) -> Response {
+/// A raw write on `#users` is an account change the server did not make, so it
+/// cannot say *which* accounts it touched: end every session's cached role.
+/// The connection that made the change carries on with the new epoch; anything
+/// else logged in has to prove itself again.
+fn end_sessions_after_users_write(db: &str, session: &mut Session, state: &ServerState) {
+    if TinyPaths::is_users_alias(db) {
+        session.world = state.sessions.revoke_all();
+    }
+}
+
+async fn op_write(req: Request, session: &mut Session, state: &ServerState) -> Response {
     let role = match require_auth(&req, session) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -781,6 +944,7 @@ async fn op_write(req: Request, session: &Session, state: &ServerState) -> Respo
     let params = req.params.unwrap_or_default();
     match state.writes.submit(&db, sql, params).await {
         Ok(w) => {
+            end_sessions_after_users_write(&db, session, state);
             let mut resp = Response::ok(req.id);
             resp.rows_affected = Some(w.rows_affected);
             resp.last_insert_rowid = Some(w.last_insert_rowid);
@@ -790,7 +954,7 @@ async fn op_write(req: Request, session: &Session, state: &ServerState) -> Respo
     }
 }
 
-async fn op_write_batch(req: Request, session: &Session, state: &ServerState) -> Response {
+async fn op_write_batch(req: Request, session: &mut Session, state: &ServerState) -> Response {
     let role = match require_auth(&req, session) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -813,6 +977,7 @@ async fn op_write_batch(req: Request, session: &Session, state: &ServerState) ->
         .collect();
     match state.writes.submit_batch(&db, stmts).await {
         Ok(b) => {
+            end_sessions_after_users_write(&db, session, state);
             let mut resp = Response::ok(req.id);
             resp.rows_affected = Some(b.rows_affected);
             resp.last_insert_rowid = Some(b.last_insert_rowid);

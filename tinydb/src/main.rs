@@ -15,7 +15,7 @@ use tinydb::file_config::FileConfig;
 use tinydb::paths::TinyPaths;
 #[cfg(feature = "backup")]
 use tinydb::schedule;
-use tinydb::server::{ServerState, serve};
+use tinydb::server::{ServerState, SessionEpochs, serve};
 use tinydb::stats::Stats;
 use tinydb::throttle::LoginThrottle;
 use tinydb::{lock, paths, tls, users};
@@ -278,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         login_throttle: Arc::new(LoginThrottle::default()),
         auth_secret,
+        sessions: Arc::new(SessionEpochs::default()),
     };
 
     // Install the stop handlers before the port opens: a SIGTERM sent the

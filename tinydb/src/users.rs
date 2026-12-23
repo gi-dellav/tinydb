@@ -103,6 +103,13 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 
 /// The verifier and role for `username`, or `None` when there is no such
 /// account (or its record is unreadable: a corrupt row must not authenticate).
+///
+/// A record is only usable when it looks exactly like one this server wrote —
+/// the standard Argon2id cost and a `SALT_LEN` salt. Both are what an unknown
+/// account is answered with, so a record that differs would show up as a
+/// different challenge: a cost no client can pick (a raw `#users` write) must
+/// not become an account-enumeration oracle, nor make every later login
+/// unmeterable work.
 pub fn lookup(users_db: &std::path::Path, username: &str) -> Option<(Verifier, Role)> {
     let conn =
         rusqlite::Connection::open_with_flags(users_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -114,7 +121,28 @@ pub fn lookup(users_db: &std::path::Path, username: &str) -> Option<(Verifier, R
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()?;
-    Some((Verifier::parse(&stored).ok()?, Role::parse(&role)?))
+    let verifier = Verifier::parse(&stored).ok()?;
+    if verifier.params != KdfParams::DEFAULT || verifier.salt.len() != scram::SALT_LEN {
+        return None;
+    }
+    Some((verifier, Role::parse(&role)?))
+}
+
+/// The role stored for `username`, without touching its verifier: an Admin
+/// shortcut has to be decided from the account as it is *now*, not from the
+/// role a connection logged in with.
+pub fn role_of(users_db: &std::path::Path, username: &str) -> Option<Role> {
+    let conn =
+        rusqlite::Connection::open_with_flags(users_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    let role: String = conn
+        .query_row(
+            "SELECT role FROM users WHERE username = ?1",
+            rusqlite::params![username],
+            |row| row.get(0),
+        )
+        .ok()?;
+    Role::parse(&role)
 }
 
 /// What the server answers to step 1 of a login. For an account that does not

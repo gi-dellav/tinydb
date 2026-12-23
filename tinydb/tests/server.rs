@@ -250,7 +250,7 @@ mod e2e {
     use tinydb::db::{ReadPool, WriteRegistry};
     use tinydb::dbadmin::DbAdmin;
     use tinydb::paths::TinyPaths;
-    use tinydb::server::{ServerState, serve};
+    use tinydb::server::{MAX_CONN_FAILURES, ServerState, SessionEpochs, serve};
     use tinydb::stats::Stats;
     use tinydb::throttle::LoginThrottle;
     use tinydb::users;
@@ -316,6 +316,7 @@ mod e2e {
                 admin: Arc::new(admin),
                 login_throttle: Arc::new(LoginThrottle::default()),
                 auth_secret,
+                sessions: Arc::new(SessionEpochs::default()),
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1187,6 +1188,174 @@ mod e2e {
             .await
             .expect("connect over TLS");
         assert!(wrong.login("carol", "carol-password").await.is_err());
+        h.stop().await;
+    }
+    // -----------------------------------------------------------------------
+    // Security: what a session, a role and the SQL itself may reach.
+    // -----------------------------------------------------------------------
+
+    fn harness_start() -> impl std::future::Future<Output = Harness> {
+        Harness::start(DbConfig::default())
+    }
+
+    /// Access is decided on the logical `db` name, so the SQL itself must not
+    /// be able to reach a file the caller was not granted: an account with
+    /// write access to `sales` must not be able to open `#users`.
+    #[tokio::test]
+    async fn sql_cannot_reach_a_database_the_caller_was_denied() {
+        let h = harness_start().await;
+        let mut admin = h.connect().await;
+        assert!(admin.login("root", "password").await.ok);
+        let mut r = req(OP_DB_CREATE);
+        r.db = Some("sales".into());
+        assert!(admin.send(r).await.ok);
+        assert!(admin.send(write_req("sales", "CREATE TABLE t(x)")).await.ok);
+
+        let mut c = h.connect().await;
+        assert!(c.login("bob", "password").await.ok);
+        let users = h.paths.users_db.display().to_string();
+        let stolen = h.root.join("stolen.db").display().to_string();
+        for sql in [
+            format!("ATTACH DATABASE '{users}' AS u"),
+            format!("ATTACH DATABASE '{stolen}' AS s"),
+            format!("VACUUM INTO '{stolen}'"),
+            "DETACH DATABASE u".to_string(),
+        ] {
+            let msg = err_text(&c.send(write_req("sales", &sql)).await);
+            assert!(msg.contains("is not allowed"), "{sql} -> {msg}");
+        }
+        // The connection is pooled and handed on: one client must not
+        // reconfigure it for the next one.
+        for sql in ["PRAGMA cache_size = 1", "PRAGMA journal_mode = DELETE"] {
+            let msg = err_text(&c.send(write_req("sales", sql)).await);
+            assert!(msg.contains("not authorized"), "{sql} -> {msg}");
+        }
+        assert!(!h.root.join("stolen.db").exists(), "no file was written");
+        // Reads still work on the database the caller *was* granted.
+        let rows = c.send(read_req("sales", "SELECT count(*) FROM t")).await;
+        assert!(rows.ok, "{rows:?}");
+        h.stop().await;
+    }
+
+    /// A password change ends the sessions opened with the old one — the
+    /// connection that made it excepted, since it is the one that proved
+    /// itself. Without this a stolen connection outlives the rotation.
+    #[tokio::test]
+    async fn a_password_change_ends_other_sessions_of_that_account() {
+        let h = harness_start().await;
+        let mut thief = h.connect().await;
+        assert!(thief.login("bob", "password").await.ok);
+        assert!(thief.send(req(OP_STATS)).await.ok);
+
+        let mut bob = h.connect().await;
+        assert!(bob.login("bob", "password").await.ok);
+        let changed = bob.passwd(None, Some("password"), "another-password").await;
+        assert!(changed.ok, "{changed:?}");
+
+        // The session that did not change the password is gone...
+        let msg = err_text(&thief.send(req(OP_STATS)).await);
+        assert!(msg.contains("log in again"), "{msg}");
+        // ...and the one that did keeps working.
+        assert!(bob.send(req(OP_STATS)).await.ok);
+        // The new password is the one that logs in now.
+        let mut fresh = h.connect().await;
+        assert!(!fresh.login("bob", "password").await.ok);
+        assert!(fresh.login("bob", "another-password").await.ok);
+        h.stop().await;
+    }
+
+    /// The Admin shortcut in `passwd`, and every Admin-only op, follow the
+    /// stored record rather than the role the connection logged in with: a
+    /// demotion takes effect at once, not at the next login.
+    #[tokio::test]
+    async fn a_demoted_admin_loses_the_shortcut_immediately() {
+        let h = harness_start().await;
+        let mut root = h.connect().await;
+        assert!(root.login("root", "password").await.ok);
+        assert!(root.user_add("carol", "Admin", "password").await.ok);
+
+        let mut carol = h.connect().await;
+        assert!(carol.login("carol", "password").await.ok);
+        // As an Admin it can reset bob's password with no proof at all.
+        assert!(carol.passwd(Some("bob"), None, "reset-by-carol").await.ok);
+
+        // Demoted the way another process can do it (`tinydb-cli users
+        // remove`/`add` against the same root): the file changes, the live
+        // session knows nothing about it. That is what the epoch cannot see,
+        // so the role is read again where it matters.
+        let users = rusqlite::Connection::open(&h.paths.users_db).unwrap();
+        users
+            .execute(
+                "UPDATE users SET role = 'Standard' WHERE username = 'carol'",
+                [],
+            )
+            .unwrap();
+        drop(users);
+        let msg = err_text(&carol.send(write_req("#users", "DELETE FROM users")).await);
+        assert!(msg.contains("admin-only"), "{msg}");
+        let msg = err_text(&carol.passwd(Some("bob"), None, "reset-again").await);
+        assert!(msg.contains("only Admin"), "{msg}");
+        let mut r = req(OP_DB_CREATE);
+        r.db = Some("nope".into());
+        let msg = err_text(&carol.send(r).await);
+        assert!(msg.contains("Admin-only"), "{msg}");
+        // The role in the session follows the record it was just read from.
+        let msg = err_text(&carol.send(write_req("#users", "DELETE FROM users")).await);
+        assert!(msg.contains("admin-only"), "{msg}");
+        h.stop().await;
+    }
+
+    /// A change to the account table that the server did not make itself
+    /// cannot say which accounts it touched, so it ends every session: an
+    /// Admin whose account was rewritten over the wire does not keep acting
+    /// on the role it logged in with.
+    #[tokio::test]
+    async fn an_out_of_band_account_edit_ends_every_session() {
+        let h = harness_start().await;
+        let mut root = h.connect().await;
+        assert!(root.login("root", "password").await.ok);
+        assert!(root.user_add("carol", "Admin", "password").await.ok);
+        let mut carol = h.connect().await;
+        assert!(carol.login("carol", "password").await.ok);
+
+        assert!(
+            root.send(write_req(
+                "#users",
+                "UPDATE users SET role = 'Standard' WHERE username = 'carol'"
+            ))
+            .await
+            .ok
+        );
+        // Carol's session is gone...
+        let msg = err_text(&carol.send(req(OP_STATS)).await);
+        assert!(msg.contains("log in again"), "{msg}");
+        // ...and the connection that edited the table keeps its own.
+        assert!(root.send(req(OP_STATS)).await.ok);
+        // Logging in again gets the role the record says.
+        let mut again = h.connect().await;
+        assert!(again.login("carol", "password").await.ok);
+        let mut r = req(OP_DB_CREATE);
+        r.db = Some("nope".into());
+        assert!(err_text(&again.send(r).await).contains("Admin-only"));
+        h.stop().await;
+    }
+
+    /// Spraying one guess at many names from a single connection is what the
+    /// per-name throttle cannot see: each name gets its free attempts.
+    #[tokio::test]
+    async fn one_connection_cannot_spray_many_names() {
+        let h = harness_start().await;
+        let mut c = h.connect().await;
+        for i in 0..MAX_CONN_FAILURES {
+            let name = format!("ghost{i}");
+            let msg = err_text(&c.login(&name, "wrong").await);
+            assert!(msg.contains("invalid credentials"), "attempt {i}: {msg}");
+        }
+        let msg = err_text(&c.login("root", "password").await);
+        assert!(msg.contains("this connection"), "{msg}");
+        // A fresh connection still logs in: the budget is per connection.
+        let mut other = h.connect().await;
+        assert!(other.login("root", "password").await.ok);
         h.stop().await;
     }
 }

@@ -387,8 +387,9 @@ async fn resolve(cli: &Cli, store: &Store) -> anyhow::Result<Target> {
     } else {
         anyhow::bail!(
             "no pinned certificate for {host}:{port}\n  \
-             first run: add --fetch-cert (optionally with --fingerprint sha256:...), \
-             or run `tinydb-cli server add NAME --host {host}:{port}`"
+             first run: add --fetch-cert --fingerprint sha256:... (the fingerprint \
+             the server prints as `tls sha256`), or run \
+             `tinydb-cli server add NAME --host {host}:{port} --fingerprint sha256:...`"
         )
     };
     let tls = tls_config(cert_pem.as_deref(), cli.insecure)?;
@@ -477,8 +478,17 @@ fn read_pem_file(path: &str) -> anyhow::Result<String> {
 /// Compare an out-of-band fingerprint with the fetched one. Accepts
 /// `sha256:<hex>` as well as bare (colon-separated) hex.
 fn check_fingerprint(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
+    // A certificate fetched over the wire is only worth pinning if its
+    // fingerprint was known beforehand: the *first* connection is exactly the
+    // one a relay in the middle can answer, and whatever it presents would
+    // then be pinned as "the server" forever. So fetching without a
+    // fingerprint to compare against is refused, not waved through.
     let Some(expected) = expected else {
-        return Ok(());
+        anyhow::bail!(
+            "refusing to pin a certificate nobody vouched for ({actual})\n  \
+             check it against the `tls sha256` line the server prints at startup, \
+             then pass --fingerprint {actual}"
+        );
     };
     let want = expected
         .trim()
@@ -1191,7 +1201,9 @@ mod tests {
     fn fingerprint_comparison() {
         let fp = "sha256:00112233445566778899aabbccddeeff";
         let hex = "00112233445566778899aabbccddeeff";
-        assert!(check_fingerprint(None, fp).is_ok());
+        // No fingerprint to compare against: refuse rather than trust whatever
+        // answered (first contact is the one a relay can win).
+        assert!(check_fingerprint(None, fp).is_err());
         assert!(check_fingerprint(Some(fp), fp).is_ok());
         assert!(check_fingerprint(Some(hex), fp).is_ok());
         assert!(check_fingerprint(Some(&hex.to_uppercase()), fp).is_ok());

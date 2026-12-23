@@ -24,7 +24,7 @@ const PROBE_KEY: &str = "@probe";
 pub const DEFAULT_PORT: u16 = 4777;
 
 /// One saved server. The password is a secret; everything else is public.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub host: String,
     #[serde(default = "default_port")]
@@ -42,6 +42,20 @@ pub struct Profile {
 
 fn default_port() -> u16 {
     DEFAULT_PORT
+}
+
+impl std::fmt::Debug for Profile {
+    /// Redacted on purpose: a `Profile` inside a `{:?}` is how a password ends
+    /// up in a log line or a bug report.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("cert_pem", &self.cert_pem.as_ref().map(|_| "<pinned cert>"))
+            .finish()
+    }
 }
 
 /// On-disk shape of the fallback store.
@@ -258,7 +272,13 @@ fn read_file(path: &Path) -> anyhow::Result<FileStore> {
 
 fn write_file(path: &Path, file: &FileStore) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
+        // A directory this call creates is ours to keep private, like the
+        // server does for its root.
+        let fresh = !parent.exists();
         std::fs::create_dir_all(parent)?;
+        if fresh {
+            restrict(parent, 0o700)?;
+        }
     }
     // The file holds passwords, so it is created 0600 rather than chmod'ed
     // afterwards: that would leave a readable window on the way in.
@@ -275,6 +295,27 @@ fn write_file(path: &Path, file: &FileStore) -> anyhow::Result<()> {
         .with_context(|| format!("create {}", path.display()))?;
     std::io::Write::write_all(&mut out, text.as_bytes())
         .with_context(|| format!("write {}", path.display()))?;
+    drop(out);
+    // `mode` above only applies when the file is *created*: a `client.toml`
+    // that already existed keeps whatever mode it had, passwords included.
+    restrict(path, 0o600)?;
+    Ok(())
+}
+
+/// Force a mode on something that holds credentials (Unix; a no-op elsewhere).
+fn restrict(path: &Path, mode: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let current = std::fs::metadata(path)
+            .map_err(|e| anyhow::Error::new(e).context(format!("stat {}", path.display())))?;
+        if current.permissions().mode() & 0o777 != mode {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("chmod {mode:o} {}", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 
@@ -345,5 +386,34 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "credentials file must be 0600");
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_existing_wide_open_file_is_tightened() {
+        let (s, path) = store("tighten");
+        // `mode` only applies on create, so a file left world-readable by an
+        // older version (or a careless `cp`) would keep that mode forever.
+        std::fs::write(&path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        s.put("prod", &profile()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "an existing file is tightened too");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_profile_never_prints_its_password() {
+        let shown = format!("{:?}", profile());
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(shown.contains("db.lan"), "{shown}");
     }
 }

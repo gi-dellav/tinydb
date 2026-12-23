@@ -125,6 +125,14 @@ pub fn single_statement(sql: &str) -> anyhow::Result<String> {
             "raw transaction control is not allowed; use write_batch for atomic multi-statement changes"
         );
     }
+    // Refused for every role: a connection serves exactly one database, and
+    // these reach a file outside it (`ATTACH`) or write one (`VACUUM INTO`).
+    // `db::guard` refuses them too — this is the message, that is the gate.
+    if let Some(kw) = first_keyword(body)
+        && matches!(kw.as_str(), "ATTACH" | "DETACH" | "VACUUM")
+    {
+        anyhow::bail!("{kw} is not allowed: each connection serves one database");
+    }
     Ok(trimmed.to_string())
 }
 
@@ -174,6 +182,119 @@ fn contains_unquoted_semicolon(s: &str) -> bool {
         }
     }
     false
+}
+
+/// Pragmas that only read. Their value is an argument naming what to inspect
+/// (`PRAGMA table_info(users)`), never a setting, so it cannot reconfigure the
+/// connection.
+const READ_ONLY_PRAGMAS: &[&str] = &[
+    "collation_list",
+    "compile_options",
+    "database_list",
+    "foreign_key_check",
+    "foreign_key_list",
+    "function_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "module_list",
+    "pragma_list",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+/// Pragmas that read when they carry no value and *set* when they do:
+/// `PRAGMA cache_size` reports 64 MiB, `PRAGMA cache_size = 1` shrinks it for
+/// every later request that reuses the pooled connection. Only the reporting
+/// form is allowed, so the list may name settings freely.
+const TOGGLEABLE_PRAGMAS: &[&str] = &[
+    "analysis_limit",
+    "application_id",
+    "automatic_index",
+    "busy_timeout",
+    "cache_size",
+    "cell_size_check",
+    "checkpoint_fullfsync",
+    "count_changes",
+    "data_version",
+    "defer_foreign_keys",
+    "encoding",
+    "foreign_keys",
+    "freelist_count",
+    "fullfsync",
+    "hard_heap_limit",
+    "ignore_check_constraints",
+    "journal_mode",
+    "journal_size_limit",
+    "legacy_alter_table",
+    "max_page_count",
+    "mmap_size",
+    "page_count",
+    "page_size",
+    "query_only",
+    "read_uncommitted",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+    "schema_version",
+    "soft_heap_limit",
+    "synchronous",
+    "temp_store",
+    "trusted_schema",
+    "user_version",
+    "wal_autocheckpoint",
+    "writable_schema",
+];
+
+/// Pragmas the server itself runs on a connection it also serves clients on.
+const SERVER_PRAGMAS: &[&str] = &["wal_checkpoint", "optimize"];
+
+/// May a client statement run `PRAGMA <name>` with this value?
+fn pragma_allowed(name: &str, value: Option<&str>) -> bool {
+    let name = name.to_ascii_lowercase();
+    SERVER_PRAGMAS.contains(&name.as_str())
+        || READ_ONLY_PRAGMAS.contains(&name.as_str())
+        || (value.is_none() && TOGGLEABLE_PRAGMAS.contains(&name.as_str()))
+}
+
+/// Refuse the statements that would reach outside the database the caller was
+/// granted.
+///
+/// Access is decided in `server::check_access` on the logical `db` name, which
+/// picks *which* file the connection is opened on: nothing in the SQL itself
+/// says which file it touches. So a Standard account with write access to
+/// `sales` could `ATTACH DATABASE '<root>/dbs/#users.db'` and edit the users
+/// table, or `VACUUM INTO` a file of its choosing as the server account. The
+/// authorizer is what closes that: it runs at prepare time on every statement,
+/// so the gate is SQLite's own parser rather than a text scan of ours.
+///
+/// Also refused: the state-changing pragmas, because the read pool hands the
+/// same connection to the next client (a `PRAGMA cache_size = 1` would outlive
+/// the request that set it), virtual tables, and `load_extension`.
+pub fn guard(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        AuthAction::CreateVtable { .. } | AuthAction::DropVtable { .. } => Authorization::Deny,
+        AuthAction::Function { function_name }
+            if function_name.eq_ignore_ascii_case("load_extension") =>
+        {
+            Authorization::Deny
+        }
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => {
+            if pragma_allowed(pragma_name, pragma_value) {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        _ => Authorization::Allow,
+    }))
 }
 
 /// Approximate serialized size of one cell (used to cap result memory).

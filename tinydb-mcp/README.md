@@ -68,8 +68,10 @@ Resolve the target in the same order as `tinydb-cli`:
    `tinydb-cli` stays its only writer.
 2. `TINYDB_USER` / `TINYDB_PASS`, or `--user` / `--password` (both visible to
    `ps`) / `--password-file PATH`.
-3. Certificate: saved pin → `--trust-cert PATH` → `--fetch-cert`
-   [`--fingerprint sha256:…`] → `$TINYDB_ROOT/certs/cert.pem` → `--insecure`.
+3. Certificate: saved pin → `--trust-cert PATH` → `--fetch-cert` **with**
+   `--fingerprint sha256:…` (a fetch without one is refused: the first
+   connection is the one a relay can win) → `$TINYDB_ROOT/certs/cert.pem` →
+   `--insecure`.
 
 Nothing is ever prompted for: stdin is the protocol and there is no TTY.
 

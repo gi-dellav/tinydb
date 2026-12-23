@@ -1201,3 +1201,82 @@ async fn the_writer_checks_the_wal_once_per_sixteen_groups() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn the_guard_refuses_what_leaves_the_database() {
+    let (root, paths) = temp_paths("guard");
+    let writes = WriteRegistry::test_registry(root.clone());
+    let reads = ReadPool::test_pool(root.clone(), DbConfig::default());
+    writes
+        .submit("g", "CREATE TABLE t(x)".into(), vec![])
+        .await
+        .unwrap();
+    let users = paths.users_db.display().to_string();
+    let steal = root.join("stolen.db").display().to_string();
+
+    // The gate itself: SQLite's own authorizer refuses the statement at
+    // prepare time, so no spelling of it gets through.
+    let conn = rusqlite::Connection::open(paths.db_path("g").unwrap()).unwrap();
+    DbConfig::default().apply(&conn).unwrap();
+    for sql in [
+        // The users table of another database, opened with the server's rights.
+        format!("ATTACH DATABASE '{users}' AS u"),
+        // A file of the caller's choosing, written with the server's rights.
+        format!("VACUUM INTO '{steal}'"),
+        // Connection state the next request would inherit from a pooled conn.
+        "PRAGMA cache_size = 1".into(),
+        "PRAGMA writable_schema = 1".into(),
+        "PRAGMA busy_timeout = 0".into(),
+        "PRAGMA temp_store = FILE".into(),
+        "PRAGMA journal_mode = DELETE".into(),
+        "CREATE VIRTUAL TABLE v USING fts5(x)".into(),
+    ] {
+        let e = conn.execute_batch(&sql).unwrap_err().to_string();
+        let denied = e.contains("not authorized") || e.contains("authorization denied");
+        assert!(denied, "{sql} -> {e}");
+    }
+    assert!(!root.join("stolen.db").exists());
+    // What the server and the clients legitimately need still runs.
+    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")
+        .unwrap();
+    let n: i64 = conn
+        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+        .unwrap();
+    assert!(n > 0);
+    drop(conn);
+
+    // And the client-visible half: one database per call, with a message.
+    for sql in [
+        format!("ATTACH DATABASE '{users}' AS u"),
+        format!("VACUUM INTO '{steal}'"),
+        "DETACH DATABASE u".into(),
+    ] {
+        let e = writes.submit("g", sql.clone(), vec![]).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is not allowed"),
+            "{sql} -> {e:#}"
+        );
+    }
+    assert!(!root.join("stolen.db").exists());
+
+    // Reads are guarded too: a readonly-looking PRAGMA still sets state.
+    let no_params: Vec<Value> = vec![];
+    let e = reads
+        .read("g", "PRAGMA cache_size = 1", &no_params)
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("not authorized"), "{e:#}");
+    // ...and the introspection a client legitimately needs still works.
+    reads
+        .read("g", "SELECT * FROM pragma_table_info('t')", &no_params)
+        .unwrap();
+    reads
+        .read("g", "SELECT * FROM pragma_table_list", &no_params)
+        .unwrap();
+    reads
+        .read("g", "SELECT * FROM pragma_database_list", &no_params)
+        .unwrap();
+    reads
+        .read("g", "SELECT * FROM sqlite_schema", &no_params)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -156,7 +156,10 @@ fn token_file(root: &Path, contents: &str) -> PathBuf {
 fn a_token_selects_the_saved_profile_on_stdio() {
     let dir = root("token-stdio");
     saved_profile(&dir);
-    let tokens = token_file(&dir, r#"{"tokens": {"tok-a": "prod"}}"#);
+    let tokens = token_file(
+        &dir,
+        r#"{"tokens": {"tok-a-0123456789abcdef0123456789abcdef": "prod"}}"#,
+    );
     // No --server, no --user, no --password, no --trust-cert: the token names
     // the saved server, which carries all four.
     let out = mcp(
@@ -167,7 +170,7 @@ fn a_token_selects_the_saved_profile_on_stdio() {
             "--token-file",
             tokens.to_str().unwrap(),
             "--token",
-            "tok-a",
+            "tok-a-0123456789abcdef0123456789abcdef",
         ],
     );
     let err = stderr(&out);
@@ -185,7 +188,10 @@ fn a_token_selects_the_saved_profile_on_stdio() {
 fn an_unknown_token_is_a_clear_error() {
     let dir = root("token-unknown");
     saved_profile(&dir);
-    let tokens = token_file(&dir, r#"{"tokens": {"tok-a": "prod"}}"#);
+    let tokens = token_file(
+        &dir,
+        r#"{"tokens": {"tok-a-0123456789abcdef0123456789abcdef": "prod"}}"#,
+    );
     let out = mcp(
         &dir,
         &[
@@ -208,7 +214,10 @@ fn an_unknown_token_is_a_clear_error() {
 fn a_token_and_a_saved_profile_cannot_both_pick_the_server() {
     let dir = root("token-both");
     saved_profile(&dir);
-    let tokens = token_file(&dir, r#"{"tokens": {"tok-a": "prod"}}"#);
+    let tokens = token_file(
+        &dir,
+        r#"{"tokens": {"tok-a-0123456789abcdef0123456789abcdef": "prod"}}"#,
+    );
     let out = mcp(
         &dir,
         &[
@@ -217,7 +226,7 @@ fn a_token_and_a_saved_profile_cannot_both_pick_the_server() {
             "--token-file",
             tokens.to_str().unwrap(),
             "--token",
-            "tok-a",
+            "tok-a-0123456789abcdef0123456789abcdef",
             "--server",
             "prod",
         ],

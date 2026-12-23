@@ -201,6 +201,10 @@ impl DbConfig {
         // Keep parsed statements on the connection: a query the client repeats
         // (every dashboard poll) then costs one `sqlite3_prepare` less.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        // Last, so the setup above (journal_mode, cache_size, ...) is not
+        // itself refused: from here on no statement may reach outside this
+        // database or reconfigure the connection (see `db::guard`).
+        crate::db::guard(conn)?;
         Ok(())
     }
 

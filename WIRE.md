@@ -124,6 +124,14 @@ the connection has not logged in yet. Login applies to the rest of the
 connection: a frame is authenticated by the connection it arrived on, not by
 anything it carries.
 
+A session lasts as long as the account behind it does. `passwd` ends every
+other session of the account it changed (`"session ended (the account changed):
+log in again"`), and a raw `write` on `#users` — an account edit the server did
+not make itself, so it cannot say which accounts it touched — ends every
+session in the process, the writer's own excepted. The role an op is checked
+against is read from the account row on each request rather than remembered
+from login, so a demotion or a removal takes effect at once.
+
 The four backup ops also need a server built with the `backup` cargo feature;
 without it they answer `"backups are not supported by this build (no `backup`
 feature)"` instead of silently doing nothing. An unknown `op` is
@@ -165,6 +173,19 @@ more trailing `;` are tolerated. Raw transaction control — a statement whose
 first keyword is `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
 `RELEASE` — is refused with `"raw transaction control is not allowed; use
 write_batch for atomic multi-statement changes"`.
+
+`ATTACH`, `DETACH` and `VACUUM` are refused for every role with `"<KW> is not
+allowed: each connection serves one database"`: access is decided on the
+logical `db` name, which is what picks the file the connection is opened on,
+and these reach a file outside it (or write one). SQLite's own authorizer backs
+that up on the connection, so no spelling of the statement gets through, and it
+also refuses virtual tables, `load_extension`, and every pragma that would
+change the connection (`cache_size=`, `journal_mode=`, `writable_schema=`,
+`temp_store=`…) — a read-pool connection is handed to the next client, so one
+client's pragma must not outlive its request. Introspection is unaffected:
+`SELECT * FROM pragma_table_info('t')`, `PRAGMA table_info(t)` on a write
+connection, the read-only pragmas (`cache_size` with no value, `page_count`,
+`schema_version`…) all answer as before.
 
 `read` additionally demands a readonly statement (`SELECT`, `WITH`, `EXPLAIN`);
 anything else is `"read endpoint only accepts readonly statements (SELECT/

@@ -56,13 +56,20 @@ stdio, one user — what Claude Desktop, Cursor and `mcp-inspector` launch:
 }
 ```
 
-`--server NAME` is a profile saved by `tinydb-cli server add`. To keep the
-password out of the client config, use a token instead:
+`--server NAME` is a profile saved by `tinydb-cli server add`. Pinning a
+certificate needs a fingerprint to compare against — `server add --fingerprint
+sha256:…` or `--fetch-cert --fingerprint sha256:…`, taken from the `tls sha256`
+line the server prints — because the first connection is exactly the one a
+relay in the middle can answer. To keep the password out of the client config,
+use a token instead:
 
 ```sh
 umask 077
 printf '{"tokens": {"%s": "prod"}}\n' "$(openssl rand -hex 32)" > ~/.tinydb/tokens.json
 ```
+
+Tokens must be at least 32 characters; a shorter one is refused rather than
+stored.
 
 ```json
 {

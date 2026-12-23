@@ -105,12 +105,21 @@ struct Slot {
     last_used: AtomicU64,
 }
 
+/// New logins run at most this many at a time. Each one costs an Argon2id
+/// derivation (64 MiB, three passes) on *this* machine, and in
+/// `--auth password` mode the credentials come from whoever is calling: a
+/// flood of made-up `USER:PASSWORD` pairs would otherwise pin memory and CPU
+/// in proportion to the caller's concurrency, before tinydb ever sees them.
+const MAX_CONCURRENT_LOGINS: usize = 4;
+
 pub struct Backend {
     target: Target,
     cache: Mutex<HashMap<String, std::sync::Arc<Slot>>>,
     connector: Connector,
     connects: AtomicU64,
     clock: AtomicU64,
+    /// Bounds concurrent dial + login (see [`MAX_CONCURRENT_LOGINS`]).
+    logins: tokio::sync::Semaphore,
 }
 
 impl Backend {
@@ -121,6 +130,7 @@ impl Backend {
             connector: Connector::Tls,
             connects: AtomicU64::new(0),
             clock: AtomicU64::new(0),
+            logins: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGINS),
         }
     }
 
@@ -132,6 +142,7 @@ impl Backend {
             connector: Connector::Fake(Mutex::new(clients.into())),
             connects: AtomicU64::new(0),
             clock: AtomicU64::new(0),
+            logins: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGINS),
         }
     }
 
@@ -168,7 +179,17 @@ impl Backend {
             // Connecting and logging in are two round-trips that a peer can
             // stall as long as it likes, so both live under one deadline: a
             // silent server must not hold this identity's slot forever.
-            let opened = tokio::time::timeout(timeout, self.dial(identity)).await;
+            let opened = tokio::time::timeout(timeout, async {
+                // Waiting for a permit is inside the deadline: a caller that
+                // cannot get one must fail, not queue up for ever.
+                let _permit = self
+                    .logins
+                    .acquire()
+                    .await
+                    .map_err(|_| ClientError::Protocol("login limiter closed".into()))?;
+                self.dial(identity).await
+            })
+            .await;
             match opened {
                 Ok(Ok((session, role))) => {
                     *slot.role.lock().unwrap() = Some(role);

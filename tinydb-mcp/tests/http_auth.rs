@@ -35,7 +35,11 @@ fn store(root: &Path) -> PathBuf {
     )
     .unwrap();
     let tokens = root.join("tokens.json");
-    std::fs::write(&tokens, r#"{"tokens": {"tok-a": "prod"}}"#).unwrap();
+    std::fs::write(
+        &tokens,
+        r#"{"tokens": {"tok-a-0123456789abcdef0123456789abcdef": "prod"}}"#,
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -134,7 +138,7 @@ fn a_request_without_a_token_is_a_401_with_a_challenge() {
     let (status, raw) = post(port, Some("Bearer not-a-token"));
     assert_eq!(status, 401, "{raw}");
 
-    let (status, raw) = post(port, Some("Bearer tok-a"));
+    let (status, raw) = post(port, Some("Bearer tok-a-0123456789abcdef0123456789abcdef"));
     assert_ne!(status, 401, "a listed token must pass the transport: {raw}");
     // The middleware's identity has to reach the tool handler; if it did not,
     // the tool would answer "no credentials" instead of reporting tinydb.

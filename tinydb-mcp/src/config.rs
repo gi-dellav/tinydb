@@ -301,6 +301,23 @@ impl Config {
             );
         }
 
+        // Every request over HTTP carries its credential in the `Authorization`
+        // header, so a public URL that is not https means the password (in
+        // `--auth password` mode, the tinydb password itself) travels in
+        // cleartext to a machine reachable from the network. Only a loopback
+        // bind may skip TLS.
+        if let (Some(url), Transport::Http(addr)) = (&public_url, &transport)
+            && !url.origin.starts_with("https://")
+            && !bind_is_loopback(addr)
+        {
+            anyhow::bail!(
+                "--public-url {} is not https, so the Authorization header would travel \
+                 in cleartext to a host other than loopback: terminate TLS in front and \
+                 pass the https URL instead",
+                url.origin
+            );
+        }
+
         if args.token.is_some() && args.http.is_some() {
             anyhow::bail!(
                 "--token is not used with --http: every request carries its own \
@@ -618,8 +635,14 @@ fn dirs_home() -> Option<PathBuf> {
 /// Compare an out-of-band fingerprint with the fetched one. Accepts
 /// `sha256:<hex>` as well as bare (colon-separated) hex.
 fn check_fingerprint(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
+    // See `tinydb-cli`: pinning whatever answers the first connection pins
+    // the relay too, so a fetch needs a fingerprint known beforehand.
     let Some(expected) = expected else {
-        return Ok(());
+        anyhow::bail!(
+            "refusing to pin a certificate nobody vouched for ({actual})\n  \
+             check it against the `tls sha256` line the server prints at startup, \
+             then pass --fingerprint {actual}"
+        );
     };
     let want = expected
         .trim()
@@ -658,7 +681,7 @@ mod tests {
     fn fingerprint_comparison_accepts_both_spellings() {
         let der = b"not really a certificate";
         let actual = pinned::fingerprint(der);
-        assert!(check_fingerprint(None, &actual).is_ok());
+        assert!(check_fingerprint(None, &actual).is_err());
         assert!(check_fingerprint(Some(&actual), &actual).is_ok());
         let with_prefix = format!("sha256:{}", actual.trim_start_matches("sha256:"));
         assert!(check_fingerprint(Some(&with_prefix), &actual).is_ok());
@@ -1207,6 +1230,29 @@ mod tests {
         let a = Args::parse_from(["tinydb-mcp", "--insecure", "--http", "[::1]:8765"]);
         let (cfg, _) = Config::resolve(a).await.unwrap();
         assert!(cfg.public_url.is_none());
+
+        // A public URL that is not https would put the Authorization header on
+        // the wire in cleartext.
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--http",
+            "0.0.0.0:8765",
+            "--public-url",
+            "http://db.example.com",
+        ]);
+        let err = format!("{:#}", Config::resolve(a).await.unwrap_err());
+        assert!(err.contains("not https"), "{err}");
+        // Loopback is the exception: nothing leaves the machine.
+        let a = Args::parse_from([
+            "tinydb-mcp",
+            "--insecure",
+            "--http",
+            "127.0.0.1:8765",
+            "--public-url",
+            "http://127.0.0.1:8765",
+        ]);
+        assert!(Config::resolve(a).await.is_ok());
 
         let a = Args::parse_from([
             "tinydb-mcp",
