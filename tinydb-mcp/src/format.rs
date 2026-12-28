@@ -247,6 +247,16 @@ fn cell_text(value: &Value) -> String {
         other => other.to_string(),
     };
     let text = text.replace('\n', "\\n").replace('\r', "\\r");
+    // Whatever else a terminal would act on (ESC above all) must not reach the
+    // screen, and the column padding assumes one printable cell.
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '\t' => ' ',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect();
     if text.chars().count() > CELL {
         let head: String = text.chars().take(CELL).collect();
         format!("{head}...")
@@ -331,6 +341,21 @@ mod tests {
         let out = read_output(&resp(&["v"], vec![vec![json!("a\nb")]]), 10);
         assert_eq!(out.text.lines().count(), 4, "{}", out.text);
         assert!(out.text.contains("a\\nb"), "{}", out.text);
+    }
+
+    #[test]
+    fn control_characters_in_cells_are_neutralised() {
+        // A cell is server data shown on someone's terminal: an ESC in it must
+        // not repaint the table, and a tab must not break the padding.
+        let out = read_output(&resp(&["v"], vec![vec![json!("a\u{1b}[2Jb\tc")]]), 10);
+        assert!(
+            !out.text.contains('\u{1b}'),
+            "escape reached the output: {:?}",
+            out.text
+        );
+        assert!(out.text.contains("a?[2Jb c"), "{}", out.text);
+        // The structured copy keeps the value it was given, untouched.
+        assert_eq!(out.data["rows"][0]["v"], json!("a\u{1b}[2Jb\tc"));
     }
 
     #[test]

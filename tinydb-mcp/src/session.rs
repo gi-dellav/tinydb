@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use tinydb_client_lib::Client as RawClient;
 use tinydb_client_lib::error::ClientError;
+use tinydb_proto_lib::scram::ct_eq;
 use tinydb_proto_lib::{Request, Response};
 
 use crate::config::Target;
@@ -37,19 +38,6 @@ impl std::fmt::Debug for Identity {
             .field("user", &self.user)
             .field("password", &"<redacted>")
             .finish()
-    }
-}
-
-impl Identity {
-    /// Cache key. Same user with a different password is a different session,
-    /// so a rotated password cannot silently reuse the old connection. The
-    /// password is hashed only so it is not repeated in the key; it is not a
-    /// security boundary (the slot holds it to re-login after a reconnect).
-    fn key(&self) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.password.hash(&mut h);
-        format!("{}\u{0}{:016x}", self.user, h.finish())
     }
 }
 
@@ -98,11 +86,34 @@ pub enum Connector {
 }
 
 struct Slot {
+    /// Whose connection this is. Kept so lookups compare the credentials
+    /// themselves — a hash of a password can collide with another password's,
+    /// and sharing a `Slot` means sharing the connection that was logged in
+    /// with it, i.e. acting as someone who never authenticated.
+    identity: Identity,
     session: tokio::sync::Mutex<Option<Session>>,
     role: Mutex<Option<String>>,
     /// The clock reading when this slot was last handed out; the smallest one
     /// is evicted first when the cache is full.
     last_used: AtomicU64,
+    /// When the live connection inside was opened, in ms on the backend's
+    /// clock. See [`MAX_SESSION_AGE`].
+    opened_ms: AtomicU64,
+}
+
+/// How long a logged-in connection is kept before it is closed and re-made.
+///
+/// tinydb ends its own sessions when an account changes, but a password
+/// rotated out of band (another host, `tinydb-cli users passwd`, a restored
+/// `users.db`) may never announce itself on this socket. Re-logging in every
+/// window bounds how long a credential that no longer works can still be used.
+/// One login per identity per window is a cost worth paying for that.
+const MAX_SESSION_AGE: Duration = Duration::from_secs(30 * 60);
+
+/// A poisoned lock is a bug somewhere else, not a reason to take every later
+/// call down with it: what these locks guard is plain, always-valid state.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// New logins run at most this many at a time. Each one costs an Argon2id
@@ -112,12 +123,36 @@ struct Slot {
 /// in proportion to the caller's concurrency, before tinydb ever sees them.
 const MAX_CONCURRENT_LOGINS: usize = 4;
 
+/// The slot for `identity`, matched on the credentials themselves: same user
+/// with a different password is a different session, and no two identities can
+/// be confused for each other by a hash collision.
+fn find_slot<'a>(
+    cache: &'a HashMap<String, Vec<std::sync::Arc<Slot>>>,
+    identity: &Identity,
+) -> Option<&'a std::sync::Arc<Slot>> {
+    cache.get(&identity.user)?.iter().find(|slot| {
+        ct_eq(
+            slot.identity.password.as_bytes(),
+            identity.password.as_bytes(),
+        )
+    })
+}
+
+fn slot_count(cache: &HashMap<String, Vec<std::sync::Arc<Slot>>>) -> usize {
+    cache.values().map(Vec::len).sum()
+}
+
 pub struct Backend {
     target: Target,
-    cache: Mutex<HashMap<String, std::sync::Arc<Slot>>>,
+    /// Slots per username: one user can be remembered with an old and a new
+    /// password at once, and those are two different sessions.
+    cache: Mutex<HashMap<String, Vec<std::sync::Arc<Slot>>>>,
     connector: Connector,
     connects: AtomicU64,
     clock: AtomicU64,
+    /// Opens of live connections are stamped against this.
+    epoch: std::time::Instant,
+    max_session_age: Duration,
     /// Bounds concurrent dial + login (see [`MAX_CONCURRENT_LOGINS`]).
     logins: tokio::sync::Semaphore,
 }
@@ -130,6 +165,8 @@ impl Backend {
             connector: Connector::Tls,
             connects: AtomicU64::new(0),
             clock: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
+            max_session_age: MAX_SESSION_AGE,
             logins: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGINS),
         }
     }
@@ -142,8 +179,22 @@ impl Backend {
             connector: Connector::Fake(Mutex::new(clients.into())),
             connects: AtomicU64::new(0),
             clock: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
+            max_session_age: MAX_SESSION_AGE,
             logins: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGINS),
         }
+    }
+
+    /// Tests that need a connection to expire without waiting 30 minutes.
+    #[cfg(test)]
+    pub fn with_max_session_age(mut self, age: Duration) -> Self {
+        self.max_session_age = age;
+        self
+    }
+
+    /// Milliseconds since this backend was created.
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
     }
 
     /// Number of connections opened so far (tests assert reuse with it).
@@ -153,16 +204,16 @@ impl Backend {
 
     /// Number of identities currently remembered (capped by `max_sessions`).
     pub fn session_count(&self) -> usize {
-        self.cache.lock().unwrap().len()
+        slot_count(&lock(&self.cache))
     }
 
     /// Role reported by the last successful login for this identity.
     pub fn role(&self, identity: &Identity) -> Option<String> {
         let slot = {
-            let cache = self.cache.lock().unwrap();
-            cache.get(&identity.key()).cloned()
+            let cache = lock(&self.cache);
+            find_slot(&cache, identity).cloned()
         }?;
-        slot.role.lock().unwrap().clone()
+        lock(&slot.role).clone()
     }
 
     /// Run exactly one request as `identity`, connecting or reconnecting first
@@ -173,8 +224,33 @@ impl Backend {
         req: Request,
         timeout: Duration,
     ) -> Result<Response, ClientError> {
-        let slot = self.slot(identity);
+        let (slot, evicted) = self.slot(identity);
+        if let Some(old) = evicted {
+            // The connection of the identity that just lost its slot: close it
+            // cleanly unless that identity is mid-request (then the last handle
+            // dropping closes the socket).
+            let taken = match old.session.try_lock() {
+                Ok(mut held) => held.take(),
+                Err(_) => None,
+            };
+            if let Some(mut session) = taken {
+                session.close().await;
+            }
+            self.forget_role(&old);
+        }
         let mut guard = slot.session.lock().await;
+        // A connection past the window is re-made, so a credential that stopped
+        // working elsewhere stops working here too.
+        let too_old = self
+            .now_ms()
+            .saturating_sub(slot.opened_ms.load(Ordering::Relaxed))
+            >= self.max_session_age.as_millis() as u64;
+        if guard.is_some() && too_old {
+            if let Some(mut session) = guard.take() {
+                session.close().await;
+            }
+            self.forget_role(&slot);
+        }
         if guard.is_none() {
             // Connecting and logging in are two round-trips that a peer can
             // stall as long as it likes, so both live under one deadline: a
@@ -192,8 +268,9 @@ impl Backend {
             .await;
             match opened {
                 Ok(Ok((session, role))) => {
-                    *slot.role.lock().unwrap() = Some(role);
+                    *lock(&slot.role) = Some(role);
                     *guard = Some(session);
+                    slot.opened_ms.store(self.now_ms(), Ordering::Relaxed);
                 }
                 Ok(Err(e)) => {
                     self.forget_role(&slot);
@@ -233,8 +310,8 @@ impl Backend {
     /// Close every live session. Best effort: used on shutdown.
     pub async fn close(&self) {
         let slots: Vec<std::sync::Arc<Slot>> = {
-            let cache = self.cache.lock().unwrap();
-            cache.values().cloned().collect()
+            let cache = lock(&self.cache);
+            cache.values().flatten().cloned().collect()
         };
         for slot in slots {
             let mut guard = slot.session.lock().await;
@@ -248,36 +325,58 @@ impl Backend {
     }
 
     fn forget_role(&self, slot: &Slot) {
-        *slot.role.lock().unwrap() = None;
+        *lock(&slot.role) = None;
     }
 
-    /// Get or create the slot for `identity`. At the cap the least recently
-    /// used slot is evicted — one identity's arrival must not close everyone
-    /// else's session.
-    fn slot(&self, identity: &Identity) -> std::sync::Arc<Slot> {
-        let key = identity.key();
+    /// Get or create the slot for `identity`, plus the slot evicted to make
+    /// room for it (the caller closes that one). At the cap the least recently
+    /// used slot goes — one identity's arrival must not close everyone else's
+    /// session.
+    fn slot(&self, identity: &Identity) -> (std::sync::Arc<Slot>, Option<std::sync::Arc<Slot>>) {
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(slot) = cache.get(&key) {
+        let mut cache = lock(&self.cache);
+        if let Some(slot) = find_slot(&cache, identity) {
             slot.last_used.store(now, Ordering::Relaxed);
-            return slot.clone();
+            return (slot.clone(), None);
         }
-        if cache.len() >= self.target.max_sessions.max(1) {
-            let oldest = cache
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                cache.remove(&oldest);
+        let mut evicted = None;
+        if slot_count(&cache) >= self.target.max_sessions.max(1) {
+            // Oldest slot in the whole cache, not just this user's: a cache
+            // full of one user's rotated passwords must still make room.
+            let mut victim: Option<(String, usize, u64)> = None;
+            for (user, slots) in cache.iter() {
+                for (i, slot) in slots.iter().enumerate() {
+                    let used = slot.last_used.load(Ordering::Relaxed);
+                    if victim.as_ref().is_none_or(|(_, _, best)| used < *best) {
+                        victim = Some((user.clone(), i, used));
+                    }
+                }
+            }
+            let mut emptied: Option<String> = None;
+            if let Some((user, i, _)) = victim
+                && let Some(slots) = cache.get_mut(&user)
+            {
+                evicted = Some(slots.remove(i));
+                if slots.is_empty() {
+                    emptied = Some(user);
+                }
+            }
+            if let Some(user) = emptied {
+                cache.remove(&user);
             }
         }
         let slot = std::sync::Arc::new(Slot {
+            identity: identity.clone(),
             session: tokio::sync::Mutex::new(None),
             role: Mutex::new(None),
             last_used: AtomicU64::new(now),
+            opened_ms: AtomicU64::new(self.now_ms()),
         });
-        cache.insert(key, slot.clone());
-        slot
+        cache
+            .entry(identity.user.clone())
+            .or_default()
+            .push(slot.clone());
+        (slot, evicted)
     }
 
     /// Connect and log in, yielding the live session and the role it settled
@@ -735,7 +834,56 @@ mod tests {
                 password: "pw".into(),
             });
         }
-        assert!(backend.cache.lock().unwrap().len() <= 4);
+        assert!(slot_count(&lock(&backend.cache)) <= 4);
+    }
+
+    #[tokio::test]
+    async fn two_passwords_for_one_user_are_two_sessions() {
+        // The cache is keyed by user, so the password must be compared, not
+        // hashed into a key: sharing a slot would let one password answer with
+        // the connection another one logged in with.
+        let (a, _) = script("Standard", vec![Response::ok(0)]);
+        let (b, _) = script("Admin", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![a, b]);
+        let old = identity();
+        let new = Identity {
+            user: "alice".into(),
+            password: "rotated".into(),
+        };
+
+        backend
+            .run(&old, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        backend
+            .run(&new, stats_req(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(backend.session_count(), 2, "one slot each, no sharing");
+        assert_eq!(backend.role(&old).as_deref(), Some("Standard"));
+        assert_eq!(backend.role(&new).as_deref(), Some("Admin"));
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_its_window_logs_in_again() {
+        let (first, _) = script("Admin", vec![Response::ok(0)]);
+        let (second, second_seen) = script("Admin", vec![Response::ok(0)]);
+        let backend = Backend::with_fake(target(), vec![first, second])
+            .with_max_session_age(Duration::from_millis(0));
+        let id = identity();
+
+        for _ in 0..2 {
+            backend
+                .run(&id, stats_req(), Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+        assert_eq!(backend.connect_count(), 2, "the stale session was replaced");
+        assert_eq!(
+            second_seen.await.unwrap()[0].op,
+            tinydb_proto_lib::OP_LOGIN,
+            "the new connection logged in on its own"
+        );
     }
 
     #[test]
@@ -754,13 +902,13 @@ mod tests {
         backend.slot(&ids[0]);
         backend.slot(&ids[4]);
 
-        let cache = backend.cache.lock().unwrap();
-        assert_eq!(cache.len(), 4, "the cap still holds");
-        assert!(cache.contains_key(&ids[0].key()), "recently used survived");
-        assert!(!cache.contains_key(&ids[1].key()), "only the oldest left");
-        assert!(cache.contains_key(&ids[2].key()));
-        assert!(cache.contains_key(&ids[3].key()));
-        assert!(cache.contains_key(&ids[4].key()));
+        let cache = lock(&backend.cache);
+        assert_eq!(slot_count(&cache), 4, "the cap still holds");
+        assert!(cache.contains_key(&ids[0].user), "recently used survived");
+        assert!(!cache.contains_key(&ids[1].user), "only the oldest left");
+        assert!(cache.contains_key(&ids[2].user));
+        assert!(cache.contains_key(&ids[3].user));
+        assert!(cache.contains_key(&ids[4].user));
     }
 
     #[tokio::test]

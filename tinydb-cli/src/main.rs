@@ -367,22 +367,24 @@ async fn resolve(cli: &Cli, store: &Store) -> anyhow::Result<Target> {
         .or_else(|| saved.as_ref().map(|p| p.port))
         .unwrap_or(DEFAULT_PORT);
 
-    // Certificate: --insecure > --trust-cert > saved pin > explicit fetch >
-    // the local server's cert.pem (convenience for 127.0.0.1).
+    // Certificate: --insecure > --trust-cert > explicit fetch > saved pin >
+    // the local server's cert.pem (convenience for the loopback server only).
+    // The explicit fetch sits above the saved pin so a fingerprint the user
+    // typed is actually checked instead of quietly shadowed by what was stored.
     let want_fetch = cli.fetch_cert || cli.fingerprint.is_some();
     let cert_pem = if cli.insecure {
         None
     } else if let Some(path) = &cli.trust_cert {
         Some(read_pem_file(path)?)
-    } else if let Some(pem) = saved.as_ref().and_then(|p| p.cert_pem.clone()) {
-        Some(pem)
     } else if want_fetch {
         let der = pinned::fetch_cert(&host, port).await?;
         let fingerprint = pinned::fingerprint(&der);
         check_fingerprint(cli.fingerprint.as_deref(), &fingerprint)?;
         eprintln!("pinned {fingerprint} for {host}:{port}");
         Some(pinned::der_to_pem(&der))
-    } else if let Some(path) = default_cert_path().filter(|p| p.exists()) {
+    } else if let Some(pem) = saved.as_ref().and_then(|p| p.cert_pem.clone()) {
+        Some(pem)
+    } else if let Some(path) = default_cert_path().filter(|p| p.exists() && is_loopback(&host)) {
         Some(read_pem_file(&path.to_string_lossy())?)
     } else {
         anyhow::bail!(
@@ -394,18 +396,20 @@ async fn resolve(cli: &Cli, store: &Store) -> anyhow::Result<Target> {
     };
     let tls = tls_config(cert_pem.as_deref(), cli.insecure)?;
 
-    let user = cli
+    let user = match cli
         .user
         .clone()
         .or_else(|| saved.as_ref().and_then(|p| p.user.clone()))
-        .unwrap_or_else(|| prompt_line(&format!("\nUsername for {host}:{port}: ")));
+    {
+        Some(user) => user,
+        None => prompt_line(&format!("\nUsername for {host}:{port}: "))?,
+    };
     let saved_password = saved.as_ref().and_then(|p| p.password.clone());
     let password_from_store = cli.password.is_none() && saved_password.is_some();
-    let password = cli
-        .password
-        .clone()
-        .or(saved_password)
-        .unwrap_or_else(|| prompt_password(&format!("Password for {user}@{host}:{port}: ")));
+    let password = match cli.password.clone().or(saved_password) {
+        Some(password) => password,
+        None => prompt_password(&format!("Password for {user}@{host}:{port}: "))?,
+    };
 
     let profile = Profile {
         host: host.clone(),
@@ -465,6 +469,15 @@ fn default_cert_path() -> Option<std::path::PathBuf> {
         Err(_) => dirs::home_dir()?.join(".tinydb"),
     };
     Some(root.join("certs").join("cert.pem"))
+}
+
+/// True for the names a server on this machine answers to. The local
+/// `cert.pem` fallback is only offered for these: a remote host must be pinned.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn read_pem_file(path: &str) -> anyhow::Result<String> {
@@ -619,22 +632,37 @@ async fn add_server(store: &Store, a: &AddServerArgs) -> anyhow::Result<()> {
         .or_else(|| existing.as_ref().map(|p| p.port))
         .unwrap_or(DEFAULT_PORT);
 
-    let user = a
+    let user = match a
         .user
         .clone()
         .or_else(|| existing.as_ref().and_then(|p| p.user.clone()))
-        .unwrap_or_else(|| prompt_line(&format!("\nUsername for {host}:{port}: ")));
-    let password = a
+    {
+        Some(user) => user,
+        None => prompt_line(&format!("\nUsername for {host}:{port}: "))?,
+    };
+    let password = match a
         .password
         .clone()
         .or_else(|| existing.as_ref().and_then(|p| p.password.clone()))
-        .unwrap_or_else(|| prompt_password(&format!("Password for {user}@{host}:{port}: ")));
+    {
+        Some(password) => password,
+        None => prompt_password(&format!("Password for {user}@{host}:{port}: "))?,
+    };
 
     let cert_pem = if a.insecure {
-        eprintln!("warning: --insecure: no certificate pinned for '{name}'");
+        eprintln!(
+            "warning: --insecure: nothing pinned, and the password is not saved for '{name}'"
+        );
         None
     } else if let Some(path) = &a.cert {
-        Some(read_pem_file(path)?)
+        let pem = read_pem_file(path)?;
+        // An explicit --fingerprint is honoured however the certificate was
+        // obtained, not only when it was fetched.
+        if a.fingerprint.is_some() {
+            let pin = pinned::PinnedCert::from_bytes(pem.as_bytes())?;
+            check_fingerprint(a.fingerprint.as_deref(), pin.fingerprint())?;
+        }
+        Some(pem)
     } else {
         let der = pinned::fetch_cert(&host, port)
             .await
@@ -661,7 +689,10 @@ async fn add_server(store: &Store, a: &AddServerArgs) -> anyhow::Result<()> {
             host: host.clone(),
             port,
             user: Some(user.clone()),
-            password: Some(password),
+            // A password learned over a connection that verified nothing is
+            // not one to keep: `--insecure` leaves the profile with the host
+            // and the user, and the prompt asks again next time.
+            password: (!a.insecure).then(|| password.clone()),
             cert_pem,
         },
     )?;
@@ -837,9 +868,10 @@ where
                 if a.role != "Standard" && a.role != "Admin" {
                     anyhow::bail!("role must be Standard or Admin");
                 }
-                let new_pw = a.new_password.unwrap_or_else(|| {
-                    prompt_password(&format!("new password for {}: ", a.username))
-                });
+                let new_pw = match a.new_password {
+                    Some(pw) => pw,
+                    None => prompt_password(&format!("new password for {}: ", a.username))?,
+                };
                 // The password becomes a verifier here: the server never sees
                 // one, not even from an Admin. It also refuses a short one, so
                 // this check just says so before connecting.
@@ -851,9 +883,10 @@ where
                 }
             }
             UsersCommand::Passwd(p) => {
-                let new_password = p
-                    .new_password
-                    .unwrap_or_else(|| prompt_password("new password: "));
+                let new_password = match p.new_password {
+                    Some(pw) => pw,
+                    None => prompt_password("new password: ")?,
+                };
                 // The login password proves a self-service change to the
                 // server; an Admin reset ignores it, so sending the proof is
                 // never wrong. Neither password crosses the wire: the old one
@@ -1012,13 +1045,25 @@ fn human_age(created_ms: u64) -> String {
 }
 
 fn cell_text(v: &Value) -> String {
-    match v {
+    let raw = match v {
         Value::Null => "NULL".to_string(),
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         other => other.to_string(),
-    }
+    };
+    // The cell is server data printed on the operator's terminal, so it is
+    // kept to one visible line: an ESC in a value could repaint the table, and
+    // a newline or a tab breaks the column padding.
+    raw.chars()
+        .map(|c| match c {
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\t' => " ".to_string(),
+            c if c.is_control() => "?".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1136,7 +1181,7 @@ fn confirm_typed(name: &str, what: &str) -> bool {
     if !std::io::stdin().is_terminal() {
         return false;
     }
-    prompt_line(&format!("type '{name}' to {what}: ")) == name
+    prompt_line(&format!("type '{name}' to {what}: ")).is_ok_and(|typed| typed == name)
 }
 
 fn confirm_drop(name: &str) -> bool {
@@ -1144,29 +1189,39 @@ fn confirm_drop(name: &str) -> bool {
 }
 
 /// Prompt for a non-secret value on stderr, then read one line from stdin.
-fn prompt_line(prompt: &str) -> String {
+fn prompt_line(prompt: &str) -> anyhow::Result<String> {
     eprint!("{prompt}");
     std::io::stderr().flush().ok();
-    read_line_trimmed()
+    Ok(read_line()?.trim().to_string())
 }
 
-fn read_line_trimmed() -> String {
+/// One line from stdin with only the line terminator removed. `trim()` would
+/// eat a trailing space, and then `printf 'secret \n'` would authenticate with
+/// a different password than the same secret typed at a terminal.
+fn read_line() -> anyhow::Result<String> {
     let mut s = String::new();
-    std::io::stdin().read_line(&mut s).ok();
-    s.trim().to_string()
+    if std::io::stdin().read_line(&mut s).context("read stdin")? == 0 {
+        anyhow::bail!("unexpected end of input (stdin is closed)");
+    }
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Prompt for a secret: echo suppressed on a terminal, plain read when stdin
 /// is a pipe (scripts, tests).
-fn prompt_password(prompt: &str) -> String {
-    if std::io::stdin().is_terminal()
-        && let Ok(s) = rpassword::prompt_password(prompt)
-    {
-        return s;
+fn prompt_password(prompt: &str) -> anyhow::Result<String> {
+    let password = if std::io::stdin().is_terminal() {
+        // No fallback to a visible read: a prompt that cannot be read from the
+        // terminal is an error, not permission to echo the password.
+        rpassword::prompt_password(prompt).context("read password from terminal")?
+    } else {
+        eprint!("{prompt}");
+        std::io::stderr().flush().ok();
+        read_line()?
+    };
+    if password.is_empty() {
+        anyhow::bail!("no password given");
     }
-    eprint!("{prompt}");
-    std::io::stderr().flush().ok();
-    read_line_trimmed()
+    Ok(password)
 }
 
 #[cfg(test)]

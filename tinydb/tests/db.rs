@@ -1280,3 +1280,41 @@ async fn the_guard_refuses_what_leaves_the_database() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn a_live_writer_always_has_a_handle_to_join() {
+    // `close_db` (behind `db_drop`/`db_restore`) joins the writer it finds in
+    // `handles`. A writer thread that existed before its handle was registered
+    // would be a thread the admin op cannot see: it would return while the
+    // thread still holds the file, and the drop would unlink a database
+    // something is still writing to. So the first successful write must leave
+    // the handle in place, and closing must take it away again.
+    let root = temp_root("joinable");
+    let paths = TinyPaths::from_root(root.clone());
+    paths.ensure_dirs().unwrap();
+    let writes = WriteRegistry::test_registry(root.clone());
+
+    writes
+        .submit("shop", "CREATE TABLE t(id INTEGER)".into(), vec![])
+        .await
+        .unwrap();
+    assert!(
+        writes.handles.lock().unwrap().contains_key("shop"),
+        "the writer's thread handle is registered"
+    );
+
+    writes.close_db("shop").unwrap();
+    assert!(
+        !writes.handles.lock().unwrap().contains_key("shop"),
+        "closing joined the thread and forgot it"
+    );
+    // The name is usable again once the admin op clears the tombstone.
+    writes.clear_closing("shop");
+    writes
+        .submit("shop", "CREATE TABLE t2(id INTEGER)".into(), vec![])
+        .await
+        .unwrap();
+    assert!(writes.handles.lock().unwrap().contains_key("shop"));
+    writes.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

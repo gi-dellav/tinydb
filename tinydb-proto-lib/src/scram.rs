@@ -161,6 +161,13 @@ fn salted_password(
     if salt.len() < 8 {
         return err("salt is too short");
     }
+    // Enforced here rather than left to each caller: `Params::new` only rejects
+    // a cost argon2 cannot run, and its own ceiling is `u32::MAX` KiB, so a
+    // cost from a hostile challenge or a crafted verifier string would reach
+    // the allocator. Both sides of the protocol go through this function.
+    if !params.is_reasonable() {
+        return err("kdf params out of the accepted range");
+    }
     let params = Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
         .map_err(|e| ScramError(format!("bad argon2 params: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -172,8 +179,15 @@ fn salted_password(
 }
 
 /// The bytes both sides must agree on for a proof to be bound to this
-/// exchange: scheme tag, length-prefixed username, the two nonces, then the
-/// channel binding.
+/// exchange: scheme tag, then the length-prefixed username, the two nonces and
+/// the channel binding.
+///
+/// Every field carries its own length, the nonces included: without that
+/// `transcript(u, c‖x, s, b)` and `transcript(u, c, x‖s, b)` are the same
+/// bytes, so whoever gets to choose how a nonce is split between the client
+/// and server halves could move a proof from one exchange to another. Callers
+/// also pin the nonce length, but that is their rule to forget — this is the
+/// one implementation both sides share.
 ///
 /// `channel_binding` is the TLS exporter ([`EXPORTER_LABEL`]), empty only where
 /// there is no TLS session to bind to (an in-memory stream in a test). A server
@@ -186,22 +200,28 @@ pub fn transcript(
     channel_binding: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        24 + 4
+        24 + 4 * 4
             + username.len()
             + client_nonce.len()
             + server_nonce.len()
-            + 4
             + channel_binding.len(),
     );
     out.extend_from_slice(SCHEME.as_bytes());
     out.push(0);
-    out.extend_from_slice(&(username.len() as u32).to_be_bytes());
-    out.extend_from_slice(username.as_bytes());
-    out.extend_from_slice(client_nonce);
-    out.extend_from_slice(server_nonce);
-    out.extend_from_slice(&(channel_binding.len() as u32).to_be_bytes());
-    out.extend_from_slice(channel_binding);
+    put_field(&mut out, username.as_bytes());
+    put_field(&mut out, client_nonce);
+    put_field(&mut out, server_nonce);
+    put_field(&mut out, channel_binding);
     out
+}
+
+/// `u32be(len) || bytes`. A field of 4 GiB or more saturates its prefix instead
+/// of wrapping — a wrapped length is a real collision, and nothing anywhere
+/// near that size can reach a transcript under the 8 MiB frame limit.
+fn put_field(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// The client's half: derived once per login, then used to prove.
@@ -380,8 +400,7 @@ pub fn new_verifier(password: &str) -> Result<String, ScramError> {
 /// unpredictable, or an attacker recomputes it and counts the accounts.
 pub fn fake_salt(secret: &[u8], username: &str) -> Vec<u8> {
     let mut msg = b"tinydb fake salt v1".to_vec();
-    msg.extend_from_slice(&(username.len() as u32).to_be_bytes());
-    msg.extend_from_slice(username.as_bytes());
+    put_field(&mut msg, username.as_bytes());
     hmac(secret, &msg)[..SALT_LEN].to_vec()
 }
 
@@ -472,6 +491,40 @@ mod tests {
             v.verify(&proof, &transcript("alice", &[1; 32], &[2; 32], &[]))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_nonce_split_cannot_be_moved_between_exchanges() {
+        // Field boundaries are explicit: moving a byte from the client nonce to
+        // the server nonce must not produce the same transcript.
+        let split = transcript("alice", &[1, 2], &[3, 4], BINDING);
+        let moved = transcript("alice", &[1], &[2, 3, 4], BINDING);
+        assert_ne!(split, moved);
+        // And the same for a peak inside a field: no amount of re-splitting can
+        // collide with a different (username, binding) pair.
+        assert_ne!(
+            transcript("alice", b"", b"x", BINDING),
+            transcript("alice", b"x", b"", BINDING)
+        );
+    }
+
+    #[test]
+    fn a_cost_the_allocator_cannot_survive_is_refused_before_deriving() {
+        let huge = KdfParams {
+            m_kib: u32::MAX,
+            t: 1,
+            p: 1,
+        };
+        assert!(!huge.is_reasonable());
+        assert!(Prover::new("a-long-secret", &[7u8; SALT_LEN], huge).is_err());
+        // The same gate guards the verify path a crafted verifier string reaches.
+        let crafted = Verifier {
+            params: huge,
+            salt: vec![7u8; SALT_LEN],
+            stored_key: [0u8; KEY_LEN],
+            server_key: [0u8; KEY_LEN],
+        };
+        assert!(!crafted.matches("a-long-secret"));
     }
 
     #[test]

@@ -92,14 +92,17 @@ Both sides build the same byte string; every proof and signature is over it:
 ```
 transcript = SCHEME || 0x00
           || u32be(len(username)) || username
-          || client_nonce
-          || server_nonce
+          || u32be(len(client_nonce)) || client_nonce
+          || u32be(len(server_nonce)) || server_nonce
           || u32be(len(binding)) || binding
 ```
 
 `u32be` is a four-byte big-endian length. `username` is the name the transcript
 belongs to — the account proving itself, not necessarily the target of a
-password change.
+password change. Every field is length-prefixed, the nonces included: without
+that a split `client_nonce ‖ server_nonce` would be indistinguishable from
+another split of the same bytes, so whoever chose the split could move a proof
+between exchanges.
 
 `binding` is the connection's **channel binding**: 32 bytes of keying material
 exported from the TLS session both sides already share, with label

@@ -781,6 +781,13 @@ impl WriteRegistry {
     fn sender_for(&self, db: &str) -> anyhow::Result<(mpsc::Sender<WriteReq>, u64)> {
         // Fail fast on bad names before spawning anything.
         self.paths.db_path(db)?;
+        // Spawning and registering the handle both happen under `inner`, on
+        // purpose: `close_db` takes that same lock to mark the name `Closing`
+        // and then joins whatever `handles` holds. A writer whose handle is not
+        // visible yet is a writer `close_db` cannot join — it would return
+        // while the thread still holds the SQLite file, and the admin op would
+        // delete or rename the file out from under it. Lock order is `inner`
+        // then `handles`, here exactly as in `close_db`/`shutdown`.
         let mut map = self.inner.lock().unwrap();
         match map.get(db) {
             Some(Slot::Active { tx, generation }) => return Ok((tx.clone(), *generation)),
@@ -791,14 +798,6 @@ impl WriteRegistry {
         }
         let (tx, rx) = mpsc::channel::<WriteReq>();
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        map.insert(
-            db.to_string(),
-            Slot::Active {
-                tx: tx.clone(),
-                generation,
-            },
-        );
-        drop(map);
         let paths = self.paths.clone();
         let config = self.config.clone();
         let stats = self.stats.clone();
@@ -808,6 +807,13 @@ impl WriteRegistry {
             .name(format!("tinydb-write-{db_name}"))
             .spawn(move || writer_loop(paths, config, stats, db_name, rx, owner, generation))
             .context("spawn writer thread")?;
+        map.insert(
+            db.to_string(),
+            Slot::Active {
+                tx: tx.clone(),
+                generation,
+            },
+        );
         self.handles.lock().unwrap().insert(db.to_string(), handle);
         Ok((tx, generation))
     }

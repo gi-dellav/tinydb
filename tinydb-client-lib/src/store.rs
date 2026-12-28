@@ -190,7 +190,11 @@ impl Store {
     pub fn names(&self) -> anyhow::Result<Vec<String>> {
         match &self.backend {
             Backend::Keyring => match entry(INDEX_KEY)?.get_password() {
-                Ok(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+                // An unreadable index is an error, never an empty list: `put`
+                // rewrites the index from what this returns, so swallowing it
+                // would silently drop every other saved server from
+                // `server list` while their keyring entries stayed behind.
+                Ok(json) => serde_json::from_str(&json).context("saved server index is corrupt"),
                 Err(keyring::Error::NoEntry) => Ok(Vec::new()),
                 Err(e) => Err(anyhow::Error::new(e).context("read keyring index")),
             },

@@ -131,18 +131,75 @@ pub fn lookup(users_db: &std::path::Path, username: &str) -> Option<(Verifier, R
 /// The role stored for `username`, without touching its verifier: an Admin
 /// shortcut has to be decided from the account as it is *now*, not from the
 /// role a connection logged in with.
-pub fn role_of(users_db: &std::path::Path, username: &str) -> Option<Role> {
-    let conn =
-        rusqlite::Connection::open_with_flags(users_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+/// A read-only connection to `users.db` kept open between requests.
+///
+/// The session refresh runs on every authenticated request, and opening SQLite
+/// — parse the header, map the WAL index, close — is the expensive part of a
+/// one-row lookup. The connection is reused while it still points at the same
+/// file: a `db_restore` (or a hand-replaced `users.db`) is a new inode, which is
+/// exactly when a cached handle would be reading a file that is no longer there.
+pub struct RoleReader {
+    path: std::path::PathBuf,
+    cached: std::sync::Mutex<Option<(FileId, rusqlite::Connection)>>,
+}
+
+/// What makes two paths the same file, so a cached handle knows when to reopen.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = (u64, Option<std::time::SystemTime>);
+
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        (meta.len(), meta.modified().ok())
+    }
+}
+
+impl RoleReader {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            cached: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Drop the cached connection. An admin op that replaces `users.db` calls
+    /// this first: on Windows an open handle blocks the rename it does, and on
+    /// every platform the handle would afterwards point at the old file.
+    pub fn release(&self) {
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The account's role, or `None` when there is no such row (or the table
+    /// cannot be read). Blocking: callers run it off the async executor.
+    pub fn role_of(&self, username: &str) -> Option<Role> {
+        let id = file_id(&std::fs::metadata(&self.path).ok()?);
+        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.as_ref().is_none_or(|(known, _)| *known != id) {
+            let conn = rusqlite::Connection::open_with_flags(
+                &self.path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
             .ok()?;
-    let role: String = conn
-        .query_row(
-            "SELECT role FROM users WHERE username = ?1",
-            rusqlite::params![username],
-            |row| row.get(0),
-        )
-        .ok()?;
-    Role::parse(&role)
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            *cached = Some((id, conn));
+        }
+        let (_, conn) = cached.as_ref()?;
+        let role: String = conn
+            .query_row(
+                "SELECT role FROM users WHERE username = ?1",
+                rusqlite::params![username],
+                |row| row.get(0),
+            )
+            .ok()?;
+        Role::parse(&role)
+    }
 }
 
 /// What the server answers to step 1 of a login. For an account that does not
@@ -341,6 +398,25 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "the secret is owner-only");
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_role_reader_follows_a_replaced_users_db() {
+        let path = temp_db("role-reader");
+        let config = DbConfig::default();
+        create_user_direct(&path, &config, "bob", "first-password", Role::Standard).unwrap();
+        let reader = RoleReader::new(path.clone());
+        assert_eq!(reader.role_of("bob"), Some(Role::Standard));
+        assert_eq!(reader.role_of("nobody"), None);
+
+        // What `db_restore` does: release the handle, then rename a new file
+        // into place. The next lookup has to read the file that is there now.
+        let staged = temp_db("role-reader-staged");
+        reader.release();
+        create_user_direct(&staged, &config, "bob", "first-password", Role::Admin).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        assert_eq!(reader.role_of("bob"), Some(Role::Admin));
         let _ = std::fs::remove_file(&path);
     }
 

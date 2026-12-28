@@ -278,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         login_throttle: Arc::new(LoginThrottle::default()),
         auth_secret,
+        users_roles: Arc::new(users::RoleReader::new(paths.users_db.clone())),
         sessions: Arc::new(SessionEpochs::default()),
     };
 

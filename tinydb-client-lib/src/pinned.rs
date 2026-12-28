@@ -26,6 +26,9 @@ pub fn fingerprint(der: &[u8]) -> String {
     out
 }
 
+/// Marks a PEM file wherever it sits in the bytes (see `from_bytes`).
+const PEM_BANNER: &[u8] = b"BEGIN CERTIFICATE";
+
 pub struct PinnedCert {
     der: CertificateDer<'static>,
     fingerprint: String,
@@ -35,15 +38,23 @@ pub struct PinnedCert {
 impl PinnedCert {
     /// Accepts a PEM certificate or raw DER bytes.
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
-        let is_pem = bytes.starts_with(b"-----BEGIN");
+        if bytes.is_empty() {
+            anyhow::bail!("pinned certificate is empty");
+        }
+        // PEM is recognised by its banner anywhere in the file, not just at
+        // byte 0: the file validator (`read_pem_file`) accepts a leading blank
+        // line, comment or BOM, and a file like that must not fall through to
+        // the DER branch — that would pin the whole text as "the certificate"
+        // and blame the server for the mismatch.
+        let is_pem = bytes
+            .windows(PEM_BANNER.len())
+            .any(|window| window == PEM_BANNER);
         let der: CertificateDer<'static> = if is_pem {
             rustls_pemfile::certs(&mut &bytes[..])
                 .next()
                 .transpose()
                 .context("parse pinned certificate PEM")?
                 .ok_or_else(|| anyhow::anyhow!("no certificate found in pinned PEM"))?
-        } else if bytes.is_empty() {
-            anyhow::bail!("pinned certificate is empty");
         } else {
             CertificateDer::from(bytes.to_vec())
         };
@@ -267,6 +278,16 @@ mod tests {
     #[test]
     fn rejects_empty_input() {
         assert!(PinnedCert::from_bytes(b"").is_err());
+    }
+
+    #[test]
+    fn a_pem_file_with_leading_junk_is_still_read_as_pem() {
+        let der = cert("bom");
+        // What `read_pem_file` accepts: the banner is there, not at byte 0.
+        let pem = format!("\n# the server's cert\n{}", der_to_pem(&der));
+        let pin = PinnedCert::from_bytes(pem.as_bytes()).unwrap();
+        assert_eq!(pin.fingerprint(), fingerprint(&der));
+        assert!(verify(&pin, &der).is_ok());
     }
 
     #[test]

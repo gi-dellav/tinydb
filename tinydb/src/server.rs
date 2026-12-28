@@ -41,6 +41,9 @@ pub struct ServerState {
     /// Per-install secret (`<root>/auth.key`) behind the fake salts that make
     /// the login challenge useless for enumerating accounts.
     pub auth_secret: Arc<[u8; 32]>,
+    /// `users.db` read-only, kept open: the session refresh reads one row per
+    /// authenticated request.
+    pub users_roles: Arc<users::RoleReader>,
     /// Account epochs: what ends a session that is already open.
     pub sessions: Arc<SessionEpochs>,
 }
@@ -369,10 +372,10 @@ async fn refresh_session(
             "session ended (the account changed): log in again",
         ));
     }
-    let users_db = state.paths.users_db.clone();
+    let roles = state.users_roles.clone();
     let who = username.clone();
     let id = req.id;
-    match run_blocking("session", id, move || users::role_of(&users_db, &who)).await {
+    match run_blocking("session", id, move || roles.role_of(&who)).await {
         Ok(Some(role)) => {
             session.role = Some(role);
             None
@@ -1127,6 +1130,12 @@ async fn op_db_restore(req: Request, session: &Session, state: &ServerState) -> 
     };
     let admin = state.admin.clone();
     let id = req.id;
+    if TinyPaths::is_users_alias(&db) {
+        // The restore replaces the file by rename: let go of the cached
+        // read connection first (an open handle blocks the rename on Windows
+        // and points at the old file everywhere).
+        state.users_roles.release();
+    }
     // Joins the DB's writer thread: must not run on the async executor.
     let res = run_blocking("db_restore", id, move || admin.restore(&db, &backup)).await;
     resolve(id, res, |undo| {

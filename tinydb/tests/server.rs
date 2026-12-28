@@ -316,6 +316,7 @@ mod e2e {
                 admin: Arc::new(admin),
                 login_throttle: Arc::new(LoginThrottle::default()),
                 auth_secret,
+                users_roles: Arc::new(users::RoleReader::new(paths.users_db.clone())),
                 sessions: Arc::new(SessionEpochs::default()),
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
