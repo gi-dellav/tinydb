@@ -10,7 +10,7 @@
 //! accepts every password it was built for and signs back with the matching
 //! key, which is what a client that authenticated the server demands.
 
-use crate::scram::{self, KdfParams, Prover, Verifier};
+use crate::scram::{self, KdfParams, Prover, Purpose, Verifier};
 use crate::{AuthChallenge, OP_LOGIN, OP_PASSWD, Request, Response};
 
 /// Cheap parameters, below `KdfParams::MIN`: test speed only.
@@ -28,8 +28,8 @@ fn verifier_for(password: &str) -> Verifier {
     Verifier {
         params: test_params(),
         salt,
-        stored_key: prover.stored_key().try_into().expect("32 bytes"),
-        server_key: prover.server_key().try_into().expect("32 bytes"),
+        stored_key: *prover.stored_key(),
+        server_key: *prover.server_key(),
     }
 }
 
@@ -85,8 +85,18 @@ impl FakeAccount {
             let proof = scram::unb64(proof)?;
             // No TLS session exists on an in-memory stream, so there is no
             // exporter to bind: a client built with `Client::new` agrees.
-            let transcript =
-                scram::transcript(&self.user, &self.client_nonce, &self.server_nonce, &[]);
+            let purpose = if req.op == OP_LOGIN {
+                Purpose::Login
+            } else {
+                Purpose::Passwd
+            };
+            let transcript = scram::transcript(
+                purpose,
+                &self.user,
+                &self.client_nonce,
+                &self.server_nonce,
+                &[],
+            );
             let signature = self
                 .verifiers
                 .iter()
@@ -150,6 +160,7 @@ mod tests {
         )
         .unwrap();
         prover.prove(&scram::transcript(
+            Purpose::Login,
             user,
             client_nonce,
             &scram::unb64(&auth.server_nonce).unwrap(),

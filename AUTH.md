@@ -23,10 +23,16 @@ scram-argon2-v1$m=65536,t=3,p=1$<salt>$<stored_key>$<server_key>
 ```
 
 - `m`, `t`, `p` are Argon2id's memory (KiB), passes and lanes;
-- `<salt>` is 16 random bytes (at least 8 accepted on parse);
+- `<salt>` is 16 random bytes;
 - `<stored_key>` and `<server_key>` are 32 bytes each.
 
-The three binary fields are base64url **without** padding.
+The three binary fields are base64url **without** padding, and each is decoded
+at exactly the length above: the encoded length is checked before anything is
+allocated, so a multi-megabyte field costs nothing but a comparison. A record
+is capped at 256 bytes, its parameters must be spelled canonically
+(`m=..,t=..,p=..`, no `+`, no leading zero, no repeated key), and every parse
+failure is a fixed sentence — the text being parsed comes from a client, and
+nothing of it is echoed back.
 
 The server's own per-install secret lives in `<root>/auth.key` (32 random
 bytes, 0600, created on first boot): it is what makes the stand-in salt of an
@@ -47,25 +53,38 @@ ServerKey  = HMAC-SHA256(key = salted, msg = "tinydb server key")
 Argon2id is version 19 (v0x13). The default cost is 64 MiB, 3 passes, 1 lane.
 
 The cost travels with the verifier, so a later default change still verifies
-what an earlier one stored. Two bounds apply:
+what an earlier one stored. One ceiling governs both sides — `m` 256 MiB,
+`t` 8, `p` 4, and never less than 8 KiB per lane, which is argon2's own
+minimum — so no single derivation can be turned into unbounded work. On top of
+that ceiling, two floors apply:
 
-- a cost the **server** accepts in a verifier a client derived (`passwd`,
-  `user_add`): exactly the default — `m` 65536 KiB, `t` 3, `p` 1 — with a
-  16-byte salt. Below the floor a leaked `users.db` is cheap to grind, above
-  the ceiling one login becomes unmeterable work, and *any* other value would
-  show up in the challenge a login gets back: a store whose records all look
-  alike is what keeps "unknown account" and "real account" the same answer.
-  Anything else is refused with `"new_verifier: argon2id cost outside the
-  accepted range (…)"`, and a stored record that is outside the bounds is
-  treated as no record at all;
-- a cost a **client** accepts from a challenge: the same ceilings, and a
-  floor of `m >= 8`, `t >= 1`, `p >= 1`. A hostile peer cannot talk a client
-  into deriving terabytes; a server already has the record and needs no floor.
+- a **stored record** (`Verifier::parse`, which every read of a record goes
+  through) must also reach `m` 19 MiB and `t` 2. Below that a leaked `users.db`
+  is cheap to grind, so a record under the floor is refused at parse time and
+  reads as no record at all;
+- a **verifier a client derived** (`passwd`, `user_add`) is pinned further: it
+  must carry exactly the default — `m` 65536 KiB, `t` 3, `p` 1 — with a
+  16-byte salt. Any other value would show up in the challenge a login gets
+  back: a store whose records all look alike is what keeps "unknown account"
+  and "real account" the same answer. Anything else is refused with
+  `"new_verifier: argon2id cost outside the accepted range (…)"`.
+
+A **client** reading a challenge applies the ceiling and no floor: a hostile
+peer — a stolen `key.pem`, an `insecure` client — cannot talk it into deriving
+terabytes, and a server already has the record, so it needs no floor. The
+derivation itself refuses anything over the ceiling before it reaches the
+allocator, which is the one gate a crafted verifier string can hit.
 
 The password itself is never given to the server, so the minimum length
 (8 characters) is a client-side and offline-path rule: the server can only
-check the cost of the verifier it is handed. Both halves enforce it from the
-same constant (`MIN_PASSWORD_LEN`).
+check the cost of the verifier it is handed, and no protocol field could carry
+a length. The clients, the CLI and the bootstrap flags enforce it from the same
+constant (`MIN_PASSWORD_LEN`).
+
+All random bytes — salts, nonces, the per-install secret — come straight from
+the OS on every call (`getrandom`), not from a per-thread generator: a forked
+child would otherwise replay its parent's stream, and a repeated `server_nonce`
+is precisely what the transcript's anti-replay property cannot survive.
 
 ## The exchange
 
@@ -91,13 +110,19 @@ Both sides build the same byte string; every proof and signature is over it:
 
 ```
 transcript = SCHEME || 0x00
+          || u32be(len(purpose)) || purpose
           || u32be(len(username)) || username
           || u32be(len(client_nonce)) || client_nonce
           || u32be(len(server_nonce)) || server_nonce
           || u32be(len(binding)) || binding
 ```
 
-`u32be` is a four-byte big-endian length. `username` is the name the transcript
+`u32be` is a four-byte big-endian length. `purpose` is `login` or `passwd` —
+the exchange the proof is being made *for*. Both prove the same account, with
+the same nonces and the same binding, so without it a proof captured from a
+login would also answer a password-change challenge.
+
+`username` is the name the transcript
 belongs to — the account proving itself, not necessarily the target of a
 password change. Every field is length-prefixed, the nonces included: without
 that a split `client_nonce ‖ server_nonce` would be indistinguishable from
@@ -110,6 +135,23 @@ exported from the TLS session both sides already share, with label
 is mixed into the transcript unconditionally. A server always has a TLS
 session, so a proof that leaves the binding out does not verify there: there is
 no message a peer could strip to remove it.
+
+The connection is TLS 1.3 only — no 1.2, and so no downgrade, renegotiation or
+extended-master-secret question — and the server resumes nothing: no session
+tickets, no session ids. The exporter is derived per connection either way, so
+the binding never depended on resumption.
+
+### Handling the secrets
+
+- every comparison of secret bytes goes through `ct_eq` (`subtle`'s
+  constant-time equality), so the compiler cannot turn it back into an
+  early-exit loop. Neither `Proof` nor `Verifier` implements `PartialEq`: `==`
+  on a proof, a stored key or a server key does not compile;
+- the Argon2 output, `Prover` and `Verifier` are wiped on drop (`zeroize`), and
+  both types print their keys as `<redacted>` under `Debug`;
+- `key.pem`, `auth.key` and the client's `client.toml` are opened first and the
+  mode is read from that handle, then forced to 0600 if it was looser — a
+  secret is never read from a file whose permissions nobody looked at.
 
 ### Proof and signature
 

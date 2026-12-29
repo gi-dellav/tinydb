@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use anyhow::Context;
+
 /// All on-disk locations for the server, rooted at `~/.tinydb`
 /// (overridable via `TINYDB_ROOT` env var, mainly for tests).
 #[derive(Debug, Clone)]
@@ -120,6 +122,35 @@ pub fn restrict(path: &std::path::Path, mode: u32) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let _ = (path, mode);
     Ok(())
+}
+
+/// Read a file that holds a secret (a private key, the per-install auth key),
+/// tightening its mode to `0o600` first.
+///
+/// The mode is looked at on the open handle the bytes come from, not on the
+/// path, so a file swapped in between cannot be read with a mode nobody saw.
+/// Tightening rather than refusing matches `ensure_dirs`, which already locks
+/// these files down at boot: an owner-only file is what is being read either
+/// way, and a failure to close the window stops the read.
+pub fn read_secret(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            restrict(path, 0o600)?;
+        }
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut &file, &mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(bytes)
 }
 
 /// Validate a backup id (the only part of a snapshot path a client controls).

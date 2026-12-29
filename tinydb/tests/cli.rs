@@ -600,6 +600,7 @@ async fn a_database_that_cannot_be_initialised_is_reported_and_removed() {
     .unwrap();
     let server_nonce = scram::unb64(&challenge.server_nonce).unwrap();
     let proof = prover.prove(&scram::transcript(
+        scram::Purpose::Login,
         "root",
         &client_nonce,
         &server_nonce,

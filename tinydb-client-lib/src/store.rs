@@ -266,12 +266,43 @@ pub fn config_path() -> PathBuf {
     home.join(".tinydb").join("client.toml")
 }
 
+/// Read the credentials file, tightening its mode first: it holds passwords,
+/// and the mode is looked at on the handle the bytes come from rather than on
+/// the path, so a file swapped in between cannot be read with a mode nobody
+/// saw. `write_file` does the same from its side.
 fn read_file(path: &Path) -> anyhow::Result<FileStore> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).with_context(|| format!("parse {}", path.display())),
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            tighten(&file, path)?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut &file, &mut text)
+                .with_context(|| format!("read {}", path.display()))?;
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileStore::default()),
         Err(e) => Err(anyhow::Error::new(e).context(format!("read {}", path.display()))),
     }
+}
+
+/// Force `0o600` on an open file whose mode is looser than that (Unix; a
+/// no-op elsewhere, where the file's ACLs are the operator's business).
+fn tighten(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            restrict(path, 0o600)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
 }
 
 fn write_file(path: &Path, file: &FileStore) -> anyhow::Result<()> {

@@ -32,8 +32,12 @@ pub const OP_DB_BACKUPS: &str = "db_backups";
 pub const OP_DB_BACKUP_DELETE: &str = "db_backup_delete";
 pub const OP_DB_RESTORE: &str = "db_restore";
 
-/// Shortest password any path accepts, so the server, the CLI and the bootstrap
-/// flags enforce one rule instead of each keeping its own copy.
+/// Shortest password any path accepts, so the clients, the CLI and the
+/// bootstrap flags enforce one rule instead of each keeping its own copy.
+///
+/// The server cannot check it: a password reaches it only as a derived
+/// verifier, which carries no length. The floor is therefore worth exactly as
+/// much as the clients that enforce it.
 pub const MIN_PASSWORD_LEN: usize = 8;
 
 /// One server-side snapshot. `id` is opaque to clients; `created_ms` is unix
@@ -51,6 +55,7 @@ pub struct BackupInfo {
 /// Backward compatible: `params`/`sqls` are optional; old clients that send
 /// only `{id, op, db, sql}` keep working unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
     /// Correlation id, assigned by the client when the request is sent.
     pub id: u64,
@@ -120,6 +125,7 @@ impl Request {
 /// Step 1's answer: everything the client needs to build its proof. Answered
 /// the same way for an account that does not exist, with a stand-in salt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthChallenge {
     /// [`scram::SCHEME`].
     pub scheme: String,
@@ -135,6 +141,7 @@ pub struct AuthChallenge {
 
 /// Server -> client. Always carries the request `id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Response {
     pub id: u64,
     pub ok: bool,
@@ -355,6 +362,14 @@ mod tests {
                 .as_deref(),
             Some("c2ln")
         );
+    }
+
+    #[test]
+    fn a_misspelled_field_is_refused_rather_than_dropped() {
+        // A dropped `client_proof` would look like a silent step 1, not a bug.
+        let err = decode_request(r#"{"id":1,"op":"login","client_prof":"x"}"#).unwrap_err();
+        assert!(err.to_string().contains("client_prof"), "{err}");
+        assert!(decode_response(r#"{"id":1,"ok":true,"server_proff":"x"}"#).is_err());
     }
 
     #[test]

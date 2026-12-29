@@ -14,7 +14,9 @@ pub fn load_or_generate(paths: &TinyPaths, regen: bool) -> anyhow::Result<Arc<Se
         generate_self_signed(paths)?;
     }
     let cert_pem = std::fs::read(&paths.cert_file).context("read cert.pem")?;
-    let key_pem = std::fs::read(&paths.key_file).context("read key.pem")?;
+    // The private key is the server identity: same mode check `ensure_dirs`
+    // does at boot, on the handle the bytes come from.
+    let key_pem = crate::paths::read_secret(&paths.key_file).context("read key.pem")?;
 
     let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_pem.as_slice())
@@ -27,7 +29,13 @@ pub fn load_or_generate(paths: &TinyPaths, regen: bool) -> anyhow::Result<Arc<Se
         .context("parse key.pem")?
         .ok_or_else(|| anyhow::anyhow!("no private key found in key.pem"))?;
 
-    let config = ServerConfig::builder()
+    // TLS 1.3 only. Every client is built from `tinydb-client-lib` and offers
+    // it, so nothing is lost by dropping 1.2 — which is where downgrade,
+    // renegotiation and extended-master-secret questions live. Resumption goes
+    // with it: a 1.3-only server has no session ids, and rustls' default
+    // ticketer issues no tickets. The transcript's channel binding is derived
+    // per connection regardless, so it never depended on either.
+    let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("build rustls server config")?;

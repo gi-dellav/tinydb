@@ -2485,11 +2485,13 @@ version = "1.0.0"
 dependencies = [
  "argon2",
  "base64",
+ "getrandom 0.4.3",
  "hmac",
- "rand 0.10.3",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

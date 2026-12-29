@@ -63,7 +63,7 @@ impl Exchange {
         let got = resp
             .server_proof
             .as_deref()
-            .and_then(scram::unb64)
+            .and_then(|s| scram::unb64_len(s, scram::KEY_LEN))
             .unwrap_or_default();
         if !scram::ct_eq(&got, &proof.server_signature) {
             return Err(ClientError::Auth {
@@ -197,6 +197,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         req_user: Option<&str>,
         caller: &str,
     ) -> Result<Exchange, ClientError> {
+        // Taken from the op itself: the request that goes out is this op, so the
+        // purpose in the transcript cannot disagree with the one the server
+        // builds for the same exchange.
+        let purpose = if op == OP_PASSWD {
+            scram::Purpose::Passwd
+        } else {
+            scram::Purpose::Login
+        };
         let client_nonce = scram::random_nonce();
         let mut req = Request::new(op);
         req.username = req_user.map(str::to_string);
@@ -211,22 +219,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 auth.scheme
             )));
         }
-        let salt = scram::unb64(&auth.salt)
-            .ok_or_else(|| ClientError::Protocol("challenge salt is not base64url".to_string()))?;
-        let server_nonce = scram::unb64(&auth.server_nonce)
-            .ok_or_else(|| ClientError::Protocol("challenge nonce is not base64url".to_string()))?;
-        if server_nonce.len() != scram::NONCE_LEN {
-            return Err(ClientError::Protocol(format!(
-                "challenge nonce is {} bytes, want {}",
-                server_nonce.len(),
-                scram::NONCE_LEN
-            )));
-        }
-        if salt.len() < 8 {
-            return Err(ClientError::Protocol(
-                "challenge salt is too short".to_string(),
-            ));
-        }
+        // Decoded at exactly the length a challenge must have: an over-long
+        // field is refused by its size, before anything is allocated.
+        let salt = scram::unb64_len(&auth.salt, scram::SALT_LEN).ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "challenge salt is not {} bytes of base64url",
+                scram::SALT_LEN
+            ))
+        })?;
+        let server_nonce =
+            scram::unb64_len(&auth.server_nonce, scram::NONCE_LEN).ok_or_else(|| {
+                ClientError::Protocol(format!(
+                    "challenge nonce is not {} bytes of base64url",
+                    scram::NONCE_LEN
+                ))
+            })?;
         // Deriving is the expensive part, and it happens before the server has
         // proved anything: refuse a cost we cannot afford rather than follow it.
         let params = KdfParams {
@@ -234,7 +241,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             t: auth.t,
             p: auth.p,
         };
-        if !params.is_reasonable() {
+        if !params.is_affordable() {
             return Err(ClientError::Protocol(format!(
                 "challenge asks for argon2id cost m={}, t={}, p={}",
                 params.m_kib, params.t, params.p
@@ -242,6 +249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
         Ok(Exchange {
             transcript: scram::transcript(
+                purpose,
                 caller,
                 &client_nonce,
                 &server_nonce,
@@ -779,6 +787,37 @@ mod tests {
         let mut client = Client::new(client_side);
         let err = client.login("alice", "pw").await.unwrap_err();
         assert!(err.to_string().contains("argon2id cost"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_challenge_with_a_wrong_sized_salt_is_refused() {
+        // An 8-byte salt was the old floor and a huge field is the old
+        // unbounded decode: both are refused before anything is derived.
+        for salt in [vec![7u8; 8], vec![7u8; 512]] {
+            let (client_side, server_side) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let (mut rd, mut wr) = tokio::io::split(server_side);
+                let mut lines = BufReader::new(&mut rd);
+                let mut line = String::new();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req = decode_request(line.trim_end()).unwrap();
+                let mut ok = Response::ok(req.id);
+                ok.auth = Some(tinydb_proto_lib::AuthChallenge {
+                    scheme: scram::SCHEME.to_string(),
+                    salt: scram::b64(&salt),
+                    m_kib: 65536,
+                    t: 3,
+                    p: 1,
+                    server_nonce: scram::b64(&scram::random_nonce()),
+                });
+                let _ = wr.write_all(encode_response(&ok).unwrap().as_bytes()).await;
+            });
+            let mut client = Client::new(client_side);
+            let err = client.login("alice", "pw").await.unwrap_err().to_string();
+            assert!(err.contains("challenge salt"), "{err}");
+        }
     }
 
     #[tokio::test]

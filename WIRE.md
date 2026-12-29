@@ -32,9 +32,11 @@ spans two lines.
   connection: the peer is not speaking the protocol in any useful way, and
   buffering it would cost memory.
 - A line that is not UTF-8 closes the connection.
-- A line that is not a valid `Request` (bad JSON, or a required field missing)
-  answers `{"id":0,"ok":false,"error":"invalid request: ..."}` and the
-  connection stays open.
+- A line that is not a valid `Request` (bad JSON, a required field missing, or
+  a field the message has no place for) answers
+  `{"id":0,"ok":false,"error":"invalid request: ..."}` and the connection stays
+  open. Unknown fields are refused rather than dropped: a misspelled
+  `client_proof` would otherwise read as a silent step 1 instead of a bug.
 
 Requests on one connection are handled **in order**, one at a time, and each
 gets exactly one response with the same `id`. A client may pipeline requests
@@ -272,10 +274,12 @@ connection never sees a half-started server.
 
 The protocol carries no version field. Within v1 the rule is **additive only**:
 
-- a new field is optional and omitted when unset (`skip_serializing_if`), so a
-  peer that does not know it still parses the message;
-- a decoder ignores fields it does not know (`serde`'s default), so sending a
-  new optional field to an old peer is harmless;
+- a new field is optional and omitted when unset (`skip_serializing_if`), so an
+  absent optional field never needs a default spelled out on the wire;
+- a decoder **refuses** fields it does not know (`deny_unknown_fields`), so a
+  peer and a message have to match. Adding a field is therefore a breaking
+  change like any other: with no version field there is no way to tell a peer
+  that predates it from one that misspelled it;
 - op names, required fields, the meaning of an existing field and the access
   rules above never change inside a major version.
 

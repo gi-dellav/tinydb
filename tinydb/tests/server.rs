@@ -447,7 +447,14 @@ mod e2e {
             )
             .unwrap();
             let server_nonce = scram::unb64(&challenge.server_nonce).unwrap();
+            // The purpose follows the op, as it does on both real sides.
+            let purpose = if op == OP_PASSWD {
+                scram::Purpose::Passwd
+            } else {
+                scram::Purpose::Login
+            };
             let proof = prover.prove(&scram::transcript(
+                purpose,
                 caller,
                 &client_nonce,
                 &server_nonce,
@@ -1066,6 +1073,7 @@ mod e2e {
             )
             .unwrap();
             let proof = prover.prove(&scram::transcript(
+                scram::Purpose::Login,
                 "root",
                 &client_nonce,
                 &scram::unb64(&challenge.server_nonce).unwrap(),

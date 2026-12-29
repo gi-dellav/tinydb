@@ -104,10 +104,11 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 /// The verifier and role for `username`, or `None` when there is no such
 /// account (or its record is unreadable: a corrupt row must not authenticate).
 ///
-/// A record is only usable when it looks exactly like one this server wrote —
-/// the standard Argon2id cost and a `SALT_LEN` salt. Both are what an unknown
+/// `Verifier::parse` has already refused a record of the wrong shape, salt
+/// length or cost range. What is left is the pin: a record is only usable when
+/// it carries exactly the cost this server writes. That is what an unknown
 /// account is answered with, so a record that differs would show up as a
-/// different challenge: a cost no client can pick (a raw `#users` write) must
+/// different challenge — a cost no client can pick (a raw `#users` write) must
 /// not become an account-enumeration oracle, nor make every later login
 /// unmeterable work.
 pub fn lookup(users_db: &std::path::Path, username: &str) -> Option<(Verifier, Role)> {
@@ -122,7 +123,7 @@ pub fn lookup(users_db: &std::path::Path, username: &str) -> Option<(Verifier, R
         )
         .ok()?;
     let verifier = Verifier::parse(&stored).ok()?;
-    if verifier.params != KdfParams::DEFAULT || verifier.salt.len() != scram::SALT_LEN {
+    if verifier.params != KdfParams::DEFAULT {
         return None;
     }
     Some((verifier, Role::parse(&role)?))
@@ -244,7 +245,7 @@ pub fn verify_login(users_db: &std::path::Path, username: &str, password: &str) 
 /// restarts — a salt that moved would be an account oracle — and never
 /// derivable from anything public.
 pub fn load_or_create_secret(path: &std::path::Path) -> anyhow::Result<[u8; 32]> {
-    if let Ok(bytes) = std::fs::read(path) {
+    if let Ok(bytes) = crate::paths::read_secret(path) {
         if let Ok(secret) = <[u8; 32]>::try_from(bytes.as_slice()) {
             return Ok(secret);
         }

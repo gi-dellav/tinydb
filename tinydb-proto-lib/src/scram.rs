@@ -15,9 +15,10 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::fmt;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Scheme tag: in the challenge, and at the head of a stored verifier.
 pub const SCHEME: &str = "scram-argon2-v1";
@@ -72,44 +73,49 @@ impl KdfParams {
     };
 
     /// Floor for a verifier the server did not create itself (the `passwd` op
-    /// takes one from the client). Below this a leaked record is cheap to
-    /// crack, so a client cannot talk the server into a weak one.
+    /// takes one from the client): below this a leaked record is cheap to
+    /// crack. [`Verifier::parse`] enforces it, so no record under the floor can
+    /// be read back at all.
     pub const MIN: Self = Self {
         m_kib: 19 * 1024,
         t: 2,
         p: 1,
     };
 
-    /// Ceiling, so a client cannot make every later login unmetered work.
+    /// Ceiling for one derivation. It bounds both sides: a client will not
+    /// follow a challenge above it (a hostile or broken peer — a stolen
+    /// `key.pem`, an `--insecure` client — must not turn one login into a
+    /// gigabyte of work), and a server accepts no verifier above it (nobody's
+    /// login should become unmeterable work).
     pub const MAX: Self = Self {
-        m_kib: 1024 * 1024,
-        t: 16,
-        p: 16,
+        m_kib: 256 * 1024,
+        t: 8,
+        p: 4,
     };
 
-    /// Sanity check for a *client* reading a challenge: the cost must be one it
-    /// can afford to derive (a hostile or broken peer could ask for terabytes),
-    /// while a floor is the server's business — it already stored the record.
-    pub fn is_reasonable(&self) -> bool {
+    /// What a *client* may be asked to derive: argon2's own structural minimum
+    /// (a floor is the server's business — it already holds the record) and not
+    /// a byte above [`KdfParams::MAX`].
+    pub fn is_affordable(&self) -> bool {
+        // Argon2id wants at least 8 KiB per lane; a cost under that is not a
+        // cost, and `Params::new` would refuse it with a library error string.
         self.m_kib >= 8
             && self.t >= 1
             && self.p >= 1
+            && self.m_kib >= 8 * self.p
             && self.m_kib <= Self::MAX.m_kib
             && self.t <= Self::MAX.t
             && self.p <= Self::MAX.p
     }
 
-    /// Bounds a *server* applies to a verifier a client sends in `passwd`:
-    /// reach the floor (a leaked record must be expensive) and stay under the
-    /// ceiling (nobody's login should become unmeterable work).
+    /// Bounds a *server* applies to a verifier a client sends (`passwd`,
+    /// `user_add`) — reach the floor and stay under the ceiling — and that
+    /// [`Verifier::parse`] applies to every record it reads.
     pub fn is_within_bounds(&self) -> bool {
-        let s = *self;
-        s.m_kib >= Self::MIN.m_kib
-            && s.t >= Self::MIN.t
-            && s.p >= Self::MIN.p
-            && s.m_kib <= Self::MAX.m_kib
-            && s.t <= Self::MAX.t
-            && s.p <= Self::MAX.p
+        self.is_affordable()
+            && self.m_kib >= Self::MIN.m_kib
+            && self.t >= Self::MIN.t
+            && self.p >= Self::MIN.p
     }
 }
 
@@ -121,10 +127,27 @@ pub fn unb64(s: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(s).ok()
 }
 
-/// `len` random bytes from the thread CSPRNG (reseeded by the OS).
+/// Decode base64url that must be **exactly** `len` bytes.
+///
+/// The encoded length is checked before anything is allocated: a field of
+/// several megabytes must not be decoded only to be thrown away, and an empty
+/// string is no valid encoding of a salt or a proof.
+pub fn unb64_len(s: &str, len: usize) -> Option<Vec<u8>> {
+    // `len` bytes take `ceil(len*4/3)` unpadded base64url characters, exactly.
+    if s.len() != (len * 4).div_ceil(3) {
+        return None;
+    }
+    let out = URL_SAFE_NO_PAD.decode(s).ok()?;
+    (out.len() == len).then_some(out)
+}
+
+/// `len` random bytes straight from the OS. Not a thread-local generator: a
+/// forked process replays its parent's stream, and a repeated `server_nonce`
+/// is exactly what the transcript's anti-replay property cannot survive. A
+/// failure here is not a degraded nonce but a broken machine, so it panics.
 pub fn random_bytes(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    rand::rng().fill(&mut out[..]);
+    getrandom::fill(&mut out).expect("the OS random source is available");
     out
 }
 
@@ -134,16 +157,10 @@ pub fn random_nonce() -> Vec<u8> {
 }
 
 /// Constant-time equality: never let a byte-by-byte early exit leak how much
-/// of a proof or a server signature matched.
+/// of a proof or a server signature matched. `subtle` keeps the compiler from
+/// turning the loop into a vectorized early-exit compare.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }
 
 fn hmac(key: &[u8], msg: &[u8]) -> [u8; KEY_LEN] {
@@ -157,30 +174,50 @@ fn salted_password(
     password: &str,
     salt: &[u8],
     params: KdfParams,
-) -> Result<[u8; KEY_LEN], ScramError> {
-    if salt.len() < 8 {
+) -> Result<Zeroizing<[u8; KEY_LEN]>, ScramError> {
+    if salt.len() < SALT_LEN {
         return err("salt is too short");
     }
     // Enforced here rather than left to each caller: `Params::new` only rejects
     // a cost argon2 cannot run, and its own ceiling is `u32::MAX` KiB, so a
     // cost from a hostile challenge or a crafted verifier string would reach
     // the allocator. Both sides of the protocol go through this function.
-    if !params.is_reasonable() {
-        return err("kdf params out of the accepted range");
+    if !params.is_affordable() {
+        return err("argon2id cost outside the accepted range");
     }
     let params = Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
-        .map_err(|e| ScramError(format!("bad argon2 params: {e}")))?;
+        .map_err(|_| ScramError("bad argon2 params".into()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; KEY_LEN];
+    // The Argon2 output is password-equivalent: it never outlives this
+    // function, and `Zeroizing` wipes it on both the success and error paths.
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
     argon2
-        .hash_password_into(password.as_bytes(), salt, &mut out)
-        .map_err(|e| ScramError(format!("argon2: {e}")))?;
+        .hash_password_into(password.as_bytes(), salt, &mut out[..])
+        .map_err(|_| ScramError("argon2 failed".into()))?;
     Ok(out)
 }
 
+/// What a proof is made *for*. Mixed into the transcript so the two exchanges
+/// that prove the same account are not interchangeable: a `client_proof` made
+/// for a login would otherwise also be a valid answer to a `passwd` challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Login,
+    Passwd,
+}
+
+impl Purpose {
+    fn tag(&self) -> &'static [u8] {
+        match self {
+            Purpose::Login => b"login",
+            Purpose::Passwd => b"passwd",
+        }
+    }
+}
+
 /// The bytes both sides must agree on for a proof to be bound to this
-/// exchange: scheme tag, then the length-prefixed username, the two nonces and
-/// the channel binding.
+/// exchange: scheme tag, purpose, then the length-prefixed username, the two
+/// nonces and the channel binding.
 ///
 /// Every field carries its own length, the nonces included: without that
 /// `transcript(u, c‖x, s, b)` and `transcript(u, c, x‖s, b)` are the same
@@ -194,13 +231,14 @@ fn salted_password(
 /// always has one, so a proof that omits it does not verify there: the binding
 /// is not negotiable and there is no message a peer could strip to remove it.
 pub fn transcript(
+    purpose: Purpose,
     username: &str,
     client_nonce: &[u8],
     server_nonce: &[u8],
     channel_binding: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        24 + 4 * 4
+        24 + 5 * 4
             + username.len()
             + client_nonce.len()
             + server_nonce.len()
@@ -208,6 +246,7 @@ pub fn transcript(
     );
     out.extend_from_slice(SCHEME.as_bytes());
     out.push(0);
+    put_field(&mut out, purpose.tag());
     put_field(&mut out, username.as_bytes());
     put_field(&mut out, client_nonce);
     put_field(&mut out, server_nonce);
@@ -225,26 +264,49 @@ fn put_field(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// The client's half: derived once per login, then used to prove.
+///
+/// `client_key` together with `stored_key` is enough to forge a proof for any
+/// transcript, so every field is wiped on drop.
 pub struct Prover {
     client_key: [u8; KEY_LEN],
     stored_key: [u8; KEY_LEN],
     server_key: [u8; KEY_LEN],
 }
 
+impl Drop for Prover {
+    fn drop(&mut self) {
+        self.client_key.zeroize();
+        self.stored_key.zeroize();
+        self.server_key.zeroize();
+    }
+}
+
 /// What the client sends, and what it expects back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Deliberately no `PartialEq`: comparing two proofs byte by byte would be a
+/// timing side channel, so comparing them at all has to mean [`ct_eq`].
+#[derive(Clone)]
 pub struct Proof {
     pub client_proof: [u8; KEY_LEN],
     pub server_signature: [u8; KEY_LEN],
 }
 
+impl fmt::Debug for Proof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Proof")
+            .field("client_proof", &"<redacted>")
+            .field("server_signature", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Prover {
     pub fn new(password: &str, salt: &[u8], params: KdfParams) -> Result<Self, ScramError> {
         let salted = salted_password(password, salt, params)?;
-        let client_key = hmac(&salted, b"tinydb client key");
+        let client_key = hmac(&salted[..], b"tinydb client key");
         Ok(Self {
             stored_key: Sha256::digest(client_key).into(),
-            server_key: hmac(&salted, b"tinydb server key"),
+            server_key: hmac(&salted[..], b"tinydb server key"),
             client_key,
         })
     }
@@ -263,22 +325,43 @@ impl Prover {
         }
     }
 
-    pub fn stored_key(&self) -> &[u8] {
+    pub fn stored_key(&self) -> &[u8; KEY_LEN] {
         &self.stored_key
     }
 
-    pub fn server_key(&self) -> &[u8] {
+    pub fn server_key(&self) -> &[u8; KEY_LEN] {
         &self.server_key
     }
 }
 
 /// The server's stored record for one account.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Like [`Proof`], no `PartialEq`: a `stored_key`/`server_key` comparison has
+/// to be a constant-time one, which is what [`ct_eq`] is for. `Debug` redacts
+/// the keys — a record that reaches a log must not leak what it holds.
 pub struct Verifier {
     pub params: KdfParams,
     pub salt: Vec<u8>,
     pub stored_key: [u8; KEY_LEN],
     pub server_key: [u8; KEY_LEN],
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        self.stored_key.zeroize();
+        self.server_key.zeroize();
+    }
+}
+
+impl fmt::Debug for Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verifier")
+            .field("params", &self.params)
+            .field("salt", &self.salt.len())
+            .field("stored_key", &"<redacted>")
+            .field("server_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Verifier {
@@ -289,11 +372,13 @@ impl Verifier {
             return None;
         }
         let mask = hmac(&self.stored_key, transcript);
-        let mut client_key = [0u8; KEY_LEN];
+        // `ClientKey = ClientProof XOR HMAC(StoredKey, transcript)`. Wiped on
+        // the way out: it is the secret that would let its holder prove.
+        let mut client_key = Zeroizing::new([0u8; KEY_LEN]);
         for (i, (p, m)) in client_proof.iter().zip(mask).enumerate() {
             client_key[i] = p ^ m;
         }
-        let stored: [u8; KEY_LEN] = Sha256::digest(client_key).into();
+        let stored: [u8; KEY_LEN] = Sha256::digest(&client_key[..]).into();
         ct_eq(&stored, &self.stored_key).then(|| hmac(&self.server_key, transcript))
     }
 
@@ -301,7 +386,7 @@ impl Verifier {
     /// `--reset-password`, tests) that already hold the plaintext.
     pub fn matches(&self, password: &str) -> bool {
         Prover::new(password, &self.salt, self.params)
-            .is_ok_and(|p| ct_eq(p.stored_key(), &self.stored_key))
+            .is_ok_and(|p| ct_eq(&p.stored_key()[..], &self.stored_key[..]))
     }
 
     /// `scram-argon2-v1$m=65536,t=3,p=1$<salt>$<stored>$<server>` (base64url).
@@ -315,7 +400,15 @@ impl Verifier {
         )
     }
 
+    /// Parse the record. Every error is a fixed message: the text being parsed
+    /// is attacker-controlled (a `new_verifier` a client sent), and echoing it
+    /// back would put kilobytes of chosen bytes into the server's reply.
     pub fn parse(stored: &str) -> Result<Self, ScramError> {
+        // A record this server wrote is ~142 bytes. Cap before splitting so an
+        // 8 MiB field cannot be walked, and nothing here scales with the input.
+        if stored.len() > MAX_VERIFIER_LEN {
+            return err("not a tinydb verifier");
+        }
         let mut parts = stored.split('$');
         let (Some(scheme), Some(tag), Some(salt), Some(stored_key), Some(server_key), None) = (
             parts.next(),
@@ -328,18 +421,23 @@ impl Verifier {
             return err("not a tinydb verifier");
         };
         if scheme != SCHEME {
-            return err(format!("unsupported scheme '{scheme}'"));
+            return err("unsupported scheme");
         }
         let params = KdfParams::parse(tag)?;
-        let salt = unb64(salt).ok_or_else(|| ScramError("bad salt encoding".into()))?;
-        let stored_key: [u8; KEY_LEN] = unb64(stored_key)
+        // Exactly `SALT_LEN` / `KEY_LEN` bytes, and the encoded length is
+        // checked before anything is decoded.
+        let salt = unb64_len(salt, SALT_LEN).ok_or_else(|| ScramError("bad salt".into()))?;
+        let stored_key: [u8; KEY_LEN] = unb64_len(stored_key, KEY_LEN)
             .and_then(|v| v.try_into().ok())
             .ok_or_else(|| ScramError("bad stored key".into()))?;
-        let server_key: [u8; KEY_LEN] = unb64(server_key)
+        let server_key: [u8; KEY_LEN] = unb64_len(server_key, KEY_LEN)
             .and_then(|v| v.try_into().ok())
             .ok_or_else(|| ScramError("bad server key".into()))?;
-        if salt.len() < 8 {
-            return err("salt is too short");
+        // A record below the floor is cheap to grind, one above the ceiling
+        // makes every later login unmeterable work: neither is a record this
+        // server would have written, so neither is readable as an account.
+        if !params.is_within_bounds() {
+            return err("argon2id cost outside the accepted range");
         }
         Ok(Self {
             params,
@@ -349,6 +447,10 @@ impl Verifier {
         })
     }
 }
+
+/// Longest verifier record accepted: a written one is ~142 bytes, so this is
+/// generous for any future parameter set and still bounds the parse.
+pub const MAX_VERIFIER_LEN: usize = 256;
 
 impl KdfParams {
     /// `m=65536,t=3,p=1`
@@ -371,13 +473,21 @@ impl KdfParams {
                 "m" => m_kib = Some(value),
                 "t" => t = Some(value),
                 "p" => p = Some(value),
-                _ => return err(format!("unknown kdf parameter '{key}'")),
+                _ => return err("unknown kdf parameter"),
             }
         }
-        match (m_kib, t, p) {
-            (Some(m_kib), Some(t), Some(p)) => Ok(Self { m_kib, t, p }),
-            _ => err("incomplete kdf parameters"),
+        let params = match (m_kib, t, p) {
+            (Some(m_kib), Some(t), Some(p)) => Self { m_kib, t, p },
+            _ => return err("incomplete kdf parameters"),
+        };
+        // One record, one spelling. `tag()` only ever writes `m=..,t=..,p=..`,
+        // so a repeated key, a reordered one, a `+65536` or an `065536` — all
+        // of which `str::parse` would otherwise swallow — denote a second
+        // spelling of one record. Refused, so a verifier has exactly one text.
+        if params.tag() != tag {
+            return err("non-canonical kdf parameters");
         }
+        Ok(params)
     }
 }
 
@@ -388,8 +498,8 @@ pub fn new_verifier(password: &str) -> Result<String, ScramError> {
     Ok(Verifier {
         params: KdfParams::DEFAULT,
         salt,
-        stored_key: prover.stored_key,
-        server_key: prover.server_key,
+        stored_key: *prover.stored_key(),
+        server_key: *prover.server_key(),
     }
     .encode())
 }
@@ -408,7 +518,9 @@ pub fn fake_salt(secret: &[u8], username: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// Cheap parameters so the tests are not 64 MiB each.
+    /// Cheap parameters so the tests are not 64 MiB each. Below
+    /// [`KdfParams::MIN`], which only [`Verifier::parse`] cares about: the
+    /// records here are built by hand, not read back from text.
     fn fast() -> KdfParams {
         KdfParams {
             m_kib: 32,
@@ -426,9 +538,19 @@ mod tests {
         Verifier {
             params: fast(),
             salt,
-            stored_key: prover.stored_key,
-            server_key: prover.server_key,
+            stored_key: *prover.stored_key(),
+            server_key: *prover.server_key(),
         }
+    }
+
+    /// A record as text, without deriving one: what [`Verifier::parse`] sees.
+    fn record(tag: &str, salt: &[u8]) -> String {
+        format!(
+            "{SCHEME}${tag}${}${}${}",
+            b64(salt),
+            b64(&[1u8; KEY_LEN]),
+            b64(&[2u8; KEY_LEN])
+        )
     }
 
     #[test]
@@ -436,19 +558,19 @@ mod tests {
         let v = verifier_for("a-long-secret");
         let client = random_nonce();
         let server = random_nonce();
-        let t = transcript("alice", &client, &server, BINDING);
+        let t = transcript(Purpose::Login, "alice", &client, &server, BINDING);
         let prover = Prover::new("a-long-secret", &v.salt, v.params).unwrap();
         let proof = prover.prove(&t);
         let sig = v
             .verify(&proof.client_proof, &t)
             .expect("the server accepts the proof");
-        assert_eq!(sig, proof.server_signature);
+        assert_eq!(&sig, &proof.server_signature);
     }
 
     #[test]
     fn a_wrong_password_cannot_prove() {
         let v = verifier_for("a-long-secret");
-        let t = transcript("alice", &[1; 32], &[2; 32], BINDING);
+        let t = transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], BINDING);
         let prover = Prover::new("wrong-password", &v.salt, v.params).unwrap();
         assert!(v.verify(&prover.prove(&t).client_proof, &t).is_none());
     }
@@ -457,25 +579,45 @@ mod tests {
     fn a_proof_is_bound_to_the_nonces_and_the_username() {
         let v = verifier_for("a-long-secret");
         let prover = Prover::new("a-long-secret", &v.salt, v.params).unwrap();
-        let t = transcript("alice", &[1; 32], &[2; 32], BINDING);
+        let t = transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], BINDING);
         let proof = prover.prove(&t).client_proof;
         assert!(v.verify(&proof, &t).is_some());
         // Replayed against a fresh server nonce, or claimed as another user.
         assert!(
-            v.verify(&proof, &transcript("alice", &[1; 32], &[3; 32], BINDING))
-                .is_none()
+            v.verify(
+                &proof,
+                &transcript(Purpose::Login, "alice", &[1; 32], &[3; 32], BINDING)
+            )
+            .is_none()
         );
         assert!(
-            v.verify(&proof, &transcript("bob", &[1; 32], &[2; 32], BINDING))
-                .is_none()
+            v.verify(
+                &proof,
+                &transcript(Purpose::Login, "bob", &[1; 32], &[2; 32], BINDING)
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn a_proof_cannot_be_moved_between_a_login_and_a_password_change() {
+        // Both exchanges prove the caller, with the same nonces and the same
+        // binding: only the purpose tells them apart.
+        let v = verifier_for("a-long-secret");
+        let prover = Prover::new("a-long-secret", &v.salt, v.params).unwrap();
+        let login = transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], BINDING);
+        let passwd = transcript(Purpose::Passwd, "alice", &[1; 32], &[2; 32], BINDING);
+        assert_ne!(login, passwd);
+        let proof = prover.prove(&login).client_proof;
+        assert!(v.verify(&proof, &login).is_some());
+        assert!(v.verify(&proof, &passwd).is_none());
     }
 
     #[test]
     fn a_proof_is_bound_to_the_tls_channel() {
         let v = verifier_for("a-long-secret");
         let prover = Prover::new("a-long-secret", &v.salt, v.params).unwrap();
-        let t = transcript("alice", &[1; 32], &[2; 32], BINDING);
+        let t = transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], BINDING);
         let proof = prover.prove(&t).client_proof;
         assert!(v.verify(&proof, &t).is_some());
         // Relayed onto another TLS session, or stripped of the binding by a
@@ -483,13 +625,22 @@ mod tests {
         assert!(
             v.verify(
                 &proof,
-                &transcript("alice", &[1; 32], &[2; 32], b"another-session")
+                &transcript(
+                    Purpose::Login,
+                    "alice",
+                    &[1; 32],
+                    &[2; 32],
+                    b"another-session"
+                )
             )
             .is_none()
         );
         assert!(
-            v.verify(&proof, &transcript("alice", &[1; 32], &[2; 32], &[]))
-                .is_none()
+            v.verify(
+                &proof,
+                &transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], &[])
+            )
+            .is_none()
         );
     }
 
@@ -497,14 +648,14 @@ mod tests {
     fn the_nonce_split_cannot_be_moved_between_exchanges() {
         // Field boundaries are explicit: moving a byte from the client nonce to
         // the server nonce must not produce the same transcript.
-        let split = transcript("alice", &[1, 2], &[3, 4], BINDING);
-        let moved = transcript("alice", &[1], &[2, 3, 4], BINDING);
+        let split = transcript(Purpose::Login, "alice", &[1, 2], &[3, 4], BINDING);
+        let moved = transcript(Purpose::Login, "alice", &[1], &[2, 3, 4], BINDING);
         assert_ne!(split, moved);
         // And the same for a peak inside a field: no amount of re-splitting can
         // collide with a different (username, binding) pair.
         assert_ne!(
-            transcript("alice", b"", b"x", BINDING),
-            transcript("alice", b"x", b"", BINDING)
+            transcript(Purpose::Login, "alice", b"", b"x", BINDING),
+            transcript(Purpose::Login, "alice", b"x", b"", BINDING)
         );
     }
 
@@ -515,7 +666,7 @@ mod tests {
             t: 1,
             p: 1,
         };
-        assert!(!huge.is_reasonable());
+        assert!(!huge.is_affordable());
         assert!(Prover::new("a-long-secret", &[7u8; SALT_LEN], huge).is_err());
         // The same gate guards the verify path a crafted verifier string reaches.
         let crafted = Verifier {
@@ -530,17 +681,29 @@ mod tests {
     #[test]
     fn a_proof_of_the_wrong_length_is_refused() {
         let v = verifier_for("a-long-secret");
-        let t = transcript("alice", &[1; 32], &[2; 32], BINDING);
+        let t = transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], BINDING);
         assert!(v.verify(&[0u8; 31], &t).is_none());
         assert!(v.verify(&[], &t).is_none());
     }
 
     #[test]
     fn verifiers_roundtrip_through_their_text_form() {
-        let v = verifier_for("a-long-secret");
+        // At the floor, since a written record never goes below it.
+        let salt = random_bytes(SALT_LEN);
+        let prover = Prover::new("a-long-secret", &salt, KdfParams::MIN).unwrap();
+        let v = Verifier {
+            params: KdfParams::MIN,
+            salt,
+            stored_key: *prover.stored_key(),
+            server_key: *prover.server_key(),
+        };
         let text = v.encode();
         assert!(text.starts_with(SCHEME), "{text}");
-        assert_eq!(Verifier::parse(&text).unwrap(), v);
+        let back = Verifier::parse(&text).unwrap();
+        assert_eq!(back.params, v.params);
+        assert_eq!(back.salt, v.salt);
+        assert!(ct_eq(&back.stored_key, &v.stored_key));
+        assert!(ct_eq(&back.server_key, &v.server_key));
     }
 
     #[test]
@@ -559,48 +722,119 @@ mod tests {
     }
 
     #[test]
-    fn weak_parameters_are_outside_the_bounds() {
+    fn a_record_outside_the_bounds_is_not_a_verifier() {
+        assert!(Verifier::parse(&record(&KdfParams::DEFAULT.tag(), &[7u8; SALT_LEN])).is_ok());
+        for tag in [
+            "m=8192,t=1,p=1",   // below the floor: cheap to grind
+            "m=65536,t=1,p=1",  // below the floor in passes
+            "m=524288,t=3,p=1", // above the ceiling: unmeterable
+            "m=65536,t=3,p=16", // above the ceiling in lanes
+            "m=8,t=1,p=16",     // argon2 cannot even run it
+        ] {
+            let bad = record(tag, &[7u8; SALT_LEN]);
+            assert_eq!(
+                Verifier::parse(&bad).unwrap_err().to_string(),
+                "argon2id cost outside the accepted range",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_not_the_standard_shape_is_refused() {
+        let tag = KdfParams::DEFAULT.tag();
+        // A 64-bit salt: not one this server ever writes, so not a record.
+        let short = record(&tag, &[7u8; 8]);
+        assert_eq!(Verifier::parse(&short).unwrap_err().to_string(), "bad salt");
+        // Nothing here scales with the input: a huge field is refused by length.
+        let huge = record(&tag, &[7u8; 4096]);
+        assert!(huge.len() > MAX_VERIFIER_LEN);
+        assert_eq!(
+            Verifier::parse(&huge).unwrap_err().to_string(),
+            "not a tinydb verifier"
+        );
+        // Neither is an empty field.
+        let empty = format!(
+            "{SCHEME}${tag}$${}${}",
+            b64(&[1u8; KEY_LEN]),
+            b64(&[2u8; KEY_LEN])
+        );
+        assert_eq!(Verifier::parse(&empty).unwrap_err().to_string(), "bad salt");
+    }
+
+    #[test]
+    fn a_verifier_error_never_echoes_the_text_it_was_given() {
+        let salt = b64(&[7u8; SALT_LEN]);
+        let key = b64(&[1u8; KEY_LEN]);
+        // A scheme field carrying a newline and an ANSI escape: the answer is
+        // the same fixed sentence, and nothing of it comes back.
+        let bad_scheme = format!("not-ours\n\u{1b}[31m$m=65536,t=3,p=1${salt}${key}${key}");
+        assert_eq!(
+            Verifier::parse(&bad_scheme).unwrap_err().to_string(),
+            "unsupported scheme"
+        );
+        let extra_field = format!("{SCHEME}$m=65536,t=3,p=1,z=9${salt}${key}${key}");
+        assert_eq!(
+            Verifier::parse(&extra_field).unwrap_err().to_string(),
+            "unknown kdf parameter"
+        );
+    }
+
+    #[test]
+    fn a_kdf_tag_has_exactly_one_spelling() {
+        let salt = b64(&[7u8; SALT_LEN]);
+        let key = b64(&[1u8; KEY_LEN]);
+        assert!(Verifier::parse(&format!("{SCHEME}$m=65536,t=3,p=1${salt}${key}${key}")).is_ok());
+        for tag in [
+            "m=+65536,t=3,p=1",
+            "m=065536,t=3,p=1",
+            "t=3,m=65536,p=1",
+            "m=65536,m=65536,t=3,p=1",
+            "m=65536,t=3,p=1,p=1",
+        ] {
+            let other = format!("{SCHEME}${tag}${salt}${key}${key}");
+            assert!(
+                Verifier::parse(&other).is_err(),
+                "{tag} is a second spelling of one record"
+            );
+        }
+    }
+
+    #[test]
+    fn unb64_len_takes_exactly_the_length_it_is_asked_for() {
+        let raw = [9u8; 32];
+        let text = b64(&raw);
+        assert_eq!(unb64_len(&text, 32).unwrap(), raw.to_vec());
+        assert!(unb64_len(&text, 33).is_none());
+        assert!(unb64_len(&text, 31).is_none());
+        assert!(unb64_len("", 32).is_none());
+        // Padded, or a non-canonical trailing bit: not a length this accepts.
+        assert!(unb64_len(&format!("{text}="), 32).is_none());
+    }
+
+    #[test]
+    fn weak_or_expensive_parameters_are_outside_the_bounds() {
         assert!(KdfParams::DEFAULT.is_within_bounds());
-        // A client only refuses what it cannot derive.
-        assert!(
-            KdfParams {
-                m_kib: 32,
-                t: 1,
-                p: 1
-            }
-            .is_reasonable()
-        );
-        assert!(
-            !KdfParams {
-                m_kib: 2_000_000,
-                t: 3,
-                p: 1
-            }
-            .is_reasonable()
-        );
+        assert!(KdfParams::DEFAULT.is_affordable());
+        // A client only refuses what it cannot derive, so the floor is the
+        // server's rule — applied to a record the server did not derive itself.
+        assert!(fast().is_affordable());
+        assert!(!fast().is_within_bounds());
+        // Above the ceiling neither side follows: 512 MiB for one derivation.
+        let greedy = KdfParams {
+            m_kib: 512 * 1024,
+            t: 3,
+            p: 1,
+        };
+        assert!(!greedy.is_affordable());
+        assert!(!greedy.is_within_bounds());
         assert!(
             !KdfParams {
                 m_kib: 65536,
                 t: 3,
                 p: 1 << 20
             }
-            .is_reasonable()
-        );
-        assert!(
-            !KdfParams {
-                m_kib: 8,
-                t: 3,
-                p: 1
-            }
-            .is_within_bounds()
-        );
-        assert!(
-            !KdfParams {
-                m_kib: 65536,
-                t: 1,
-                p: 1
-            }
-            .is_within_bounds()
+            .is_affordable()
         );
         assert!(
             !KdfParams {
@@ -608,12 +842,29 @@ mod tests {
                 t: 3,
                 p: 0
             }
-            .is_within_bounds()
+            .is_affordable()
         );
         assert!(
             !KdfParams {
-                m_kib: 1 << 21,
-                t: 3,
+                m_kib: 65536,
+                t: 0,
+                p: 1
+            }
+            .is_affordable()
+        );
+        assert!(
+            !KdfParams {
+                m_kib: 8,
+                t: 1,
+                p: 16
+            }
+            .is_affordable(),
+            "argon2 needs 8 KiB per lane"
+        );
+        assert!(
+            !KdfParams {
+                m_kib: 8192,
+                t: 1,
                 p: 1
             }
             .is_within_bounds()
@@ -656,5 +907,17 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(ct_eq(b"", b""));
+    }
+
+    #[test]
+    fn a_record_never_prints_its_keys() {
+        let v = verifier_for("a-long-secret");
+        let shown = format!("{v:?}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(!shown.contains(&b64(&v.stored_key)), "{shown}");
+        let p = Prover::new("a-long-secret", &v.salt, v.params).unwrap();
+        let t = transcript(Purpose::Login, "alice", &[1; 32], &[2; 32], BINDING);
+        let shown = format!("{:?}", p.prove(&t));
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 }

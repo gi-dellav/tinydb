@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tinydb_proto_lib::scram::{KdfParams, Verifier};
+use tinydb_proto_lib::scram::{KdfParams, Purpose, Verifier};
 use tinydb_proto_lib::{
     AuthChallenge, OP_DB_BACKUP, OP_DB_BACKUP_DELETE, OP_DB_BACKUPS, OP_DB_CREATE, OP_DB_DROP,
     OP_DB_LIST, OP_DB_RESTORE, OP_LOGIN, OP_PASSWD, OP_READ, OP_STATS, OP_USER_ADD, OP_WRITE,
@@ -455,15 +455,14 @@ async fn start_exchange(
     session: &mut Session,
     state: &ServerState,
 ) -> Result<AuthChallenge, Response> {
-    let Some(client_nonce) = client_nonce.and_then(scram::unb64) else {
-        return Err(Response::err(id, "client_nonce is required to start"));
-    };
-    if client_nonce.len() != scram::NONCE_LEN {
+    // Exactly a nonce's length, checked before the field is decoded.
+    let Some(client_nonce) = client_nonce.and_then(|n| scram::unb64_len(n, scram::NONCE_LEN))
+    else {
         return Err(Response::err(
             id,
             format!("client_nonce must be {} bytes", scram::NONCE_LEN),
         ));
-    }
+    };
     let server_nonce = scram::random_nonce();
     let (users_db, secret, name) = (
         state.paths.users_db.clone(),
@@ -497,20 +496,23 @@ async fn start_exchange(
 /// password, an unknown account and an account with an unreadable record alike
 /// — all three do the same work and get the same answer.
 fn finish_exchange(
+    purpose: Purpose,
     session: &mut Session,
     user: &str,
     proof: Option<&str>,
     server_nonce: Option<&str>,
 ) -> Option<([u8; 32], Pending)> {
     let pending = session.pending.take().filter(|p| p.username == user)?;
-    let proof = scram::unb64(proof?)?;
+    let proof = scram::unb64_len(proof?, scram::KEY_LEN)?;
     // The client echoes our nonce: a proof from another exchange is refused
     // even before the check, so it cannot be replayed against a re-ordered
     // handshake.
-    if !scram::ct_eq(&scram::unb64(server_nonce?)?, &pending.server_nonce) {
+    let echoed = server_nonce.and_then(|n| scram::unb64_len(n, scram::NONCE_LEN))?;
+    if !scram::ct_eq(&echoed, &pending.server_nonce) {
         return None;
     }
     let transcript = scram::transcript(
+        purpose,
         &pending.username,
         &pending.client_nonce,
         &pending.server_nonce,
@@ -565,6 +567,7 @@ async fn op_login(req: Request, session: &mut Session, state: &ServerState) -> R
     // Step 2: the proof arrives.
     if req.client_proof.is_some() {
         let done = finish_exchange(
+            scram::Purpose::Login,
             session,
             &username,
             req.client_proof.as_deref(),
@@ -669,6 +672,7 @@ async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> 
             );
         }
         let done = finish_exchange(
+            scram::Purpose::Passwd,
             session,
             &caller,
             req.client_proof.as_deref(),
@@ -722,26 +726,23 @@ async fn op_passwd(req: Request, session: &mut Session, state: &ServerState) -> 
 /// A verifier a client derived, checked before it becomes someone's stored
 /// record. Both paths that take one (`passwd`, `user_add`) come through here.
 ///
-/// It must parse and carry exactly the cost this server writes itself: a
-/// cheaper one would make a leaked `users.db` cheap to grind, an expensive one
-/// would make every later login unmeterable work, and *any* other one would be
-/// visible in the challenge a login gets back — which is precisely what tells
-/// a real account from an unknown one. The salt must be the standard length
-/// for the same reason.
+/// It must parse — which already pins the salt to `SALT_LEN` and the cost to
+/// the range above the floor — and carry exactly the cost this server writes
+/// itself: a cheaper one would make a leaked `users.db` cheap to grind, an
+/// expensive one would make every later login unmeterable work, and *any*
+/// other one would be visible in the challenge a login gets back — which is
+/// precisely what tells a real account from an unknown one.
 fn check_new_verifier(id: u64, text: &str) -> Result<Verifier, Response> {
     let parsed =
         Verifier::parse(text).map_err(|e| Response::err(id, format!("new_verifier: {e}")))?;
     let want = KdfParams::DEFAULT;
-    if parsed.params != want || parsed.salt.len() != scram::SALT_LEN {
+    if parsed.params != want {
         return Err(Response::err(
             id,
             format!(
                 "new_verifier: argon2id cost outside the accepted range \
-                 (want m {}, t {}, p {} and a {}-byte salt; use the client's own derivation)",
-                want.m_kib,
-                want.t,
-                want.p,
-                scram::SALT_LEN
+                 (want m {}, t {}, p {}; use the client's own derivation)",
+                want.m_kib, want.t, want.p
             ),
         ));
     }
