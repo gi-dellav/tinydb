@@ -113,8 +113,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: github release
+      # Each target uploads itself, so a runner that queues for minutes (macOS
+      # routinely does) cannot hold the assets the finished targets produced.
+      # Whichever job runs first creates the release; the rest find it already
+      # there and upload into it.
+      - name: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" \
+                 --title "$GITHUB_REF_NAME" --generate-notes \
+            || gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+  checksums:
+    name: SHA256SUMS
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -123,19 +140,14 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # One checksum file for everything, computed where `sha256sum` exists.
+      # One checksum file for everything: it can only exist once every target
+      # has landed, so it is the one asset that has to wait for the matrix.
       - name: checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd dist
           sha256sum *.tar.gz *.zip > SHA256SUMS
-
-      - name: publish
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" \
-                 --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber

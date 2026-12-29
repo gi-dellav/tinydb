@@ -83,8 +83,12 @@ jobs:
       - name: smoke test
         run: |
           set -euo pipefail
+          # The image ships no public URL: it stands in for the name a TLS
+          # proxy in front would serve, so the container accepts the public
+          # Host the curls below send.
           docker run -d --name tinydb -p 4777:4777 -p 8765:8765 \
-            -e TINYDB_BOOTSTRAP_ADMIN=admin:admin1234 tinydb:ci
+            -e TINYDB_BOOTSTRAP_ADMIN=admin:admin1234 \
+            -e TINYDB_MCP_PUBLIC_URL=https://localhost:8765 tinydb:ci
           for _ in $(seq 1 60); do
             [[ "$(docker inspect -f '{{.State.Health.Status}}' tinydb)" == healthy ]] && break
             [[ "$(docker inspect -f '{{.State.Running}}' tinydb)" == true ]] \
@@ -92,8 +96,7 @@ jobs:
             sleep 2
           done
 
-          # 403 on a bare GET means the default localhost Host allow-list is in
-          # force; the POSTs below send the public Host from TINYDB_MCP_PUBLIC_URL.
+          # The POSTs below send the public Host from TINYDB_MCP_PUBLIC_URL.
           host=localhost
           curl -sS -o /dev/null -w '%{http_code}\n' -X POST "http://$host:8765/mcp" \
             -H 'content-type: application/json' \

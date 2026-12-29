@@ -35,15 +35,17 @@ COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.
 ENV TINYDB_ROOT=/data \
     TINYDB_HOST=0.0.0.0 \
     TINYDB_PORT=4777 \
-    TINYDB_MCP_ADDR=0.0.0.0:8765 \
-    TINYDB_MCP_PUBLIC_URL=http://localhost:8765
+    TINYDB_MCP_ADDR=0.0.0.0:8765
 
 USER tinydb
 VOLUME ["/data"]
 
 # 4777 is tinydb behind its own TLS (pin the fingerprint it prints at startup);
 # 8765 is the MCP streamable-HTTP endpoint at /mcp, plain HTTP on purpose —
-# terminate TLS in front of it, the Authorization header is a credential.
+# terminate TLS in front of it and set TINYDB_MCP_PUBLIC_URL=https://HOST (the
+# name clients type). The Authorization header is a credential, so no insecure
+# default is baked in: without an https public URL tinydb-mcp refuses to start
+# on a network address rather than answering on 0.0.0.0 under a localhost name.
 EXPOSE 4777 8765
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s \

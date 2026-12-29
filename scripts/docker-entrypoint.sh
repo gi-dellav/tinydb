@@ -41,10 +41,15 @@ if [[ ! -s "$cert" ]]; then
     exit 1
 fi
 
-tinydb-mcp --http "$mcp_addr" \
-    --public-url "${TINYDB_MCP_PUBLIC_URL:-http://localhost:8765}" \
-    --host 127.0.0.1 --port "$port" \
-    --trust-cert "$cert" "$@" &
+mcp_args=(--http "$mcp_addr" --host 127.0.0.1 --port "$port" --trust-cert "$cert")
+# No default: an http://localhost fallback would hand the operator a Host
+# allow-list no real client matches, over cleartext. Left unset, tinydb-mcp
+# refuses to start on a network address and prints the --public-url to pass.
+if [[ -n "${TINYDB_MCP_PUBLIC_URL:-}" ]]; then
+    mcp_args+=(--public-url "$TINYDB_MCP_PUBLIC_URL")
+fi
+
+tinydb-mcp "${mcp_args[@]}" "$@" &
 mcp_pid=$!
 
 set +e
