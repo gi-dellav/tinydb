@@ -8,7 +8,7 @@ resolver = "2"
 # `version.workspace = true`, so a release tag, the binaries and `--version`
 # cannot drift apart. Bump here, nowhere else.
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/gi-dellav/tinydb/"

@@ -21,7 +21,7 @@ Prebuilt `tinydb`, `tinydb-cli` and `tinydb-mcp` for Linux (x86_64), macOS
 `SHA256SUMS` file:
 
 ```sh
-tar -xzf tinydb-cli-v1.0.0-x86_64-unknown-linux-gnu.tar.gz -C /usr/local/bin
+tar -xzf tinydb-cli-v1.0.1-x86_64-unknown-linux-gnu.tar.gz -C /usr/local/bin
 sha256sum -c SHA256SUMS     # where the release is unpacked
 ```
 

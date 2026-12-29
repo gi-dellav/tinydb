@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "tinydb"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "tinydb-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "tinydb-client-lib"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "tinydb-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "tinydb-proto-lib"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "base64",
