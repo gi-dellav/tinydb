@@ -13,6 +13,22 @@ over a TLS wire protocol with pinned certificates and a SCRAM-style login
 - `tinydb-mcp` — the same server as [MCP](https://modelcontextprotocol.io)
   tools, for assistants.
 
+## Installing
+
+Prebuilt `tinydb`, `tinydb-cli` and `tinydb-mcp` for Linux (x86_64), macOS
+(arm64 and x86_64) and Windows (x86_64) are attached to each
+[release](https://github.com/gi-dellav/tinydb/releases), next to a
+`SHA256SUMS` file:
+
+```sh
+tar -xzf tinydb-cli-v1.0.0-x86_64-unknown-linux-gnu.tar.gz -C /usr/local/bin
+sha256sum -c SHA256SUMS     # where the release is unpacked
+```
+
+From a checkout, `cargo build --release -p tinydb -p tinydb-cli` (add
+`--features http` for `tinydb-mcp --http`), or `docker build -t tinydb .` —
+the image runs both the server and the MCP server (`scripts/docker-entrypoint.sh`).
+
 ## Setting up the database
 
 ```sh
